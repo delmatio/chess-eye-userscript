@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      1.0.0
+// @version      1.1.0
 // @description  Reads the board, runs Stockfish, draws the three best moves
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -40,10 +40,15 @@ window.__eyeEngineUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscri
     source: null,
     board: null,
     rect: null,
+    lastLog: "",
+    log: [],
   });
 
   const log = (...parts) => {
     const line = parts.join(" ");
+    EYE.lastLog = line;
+    EYE.log.push(line);
+    if (EYE.log.length > 40) EYE.log.shift();
     try {
       window.webkit.messageHandlers.eyeLog.postMessage(line);
     } catch (_) {
@@ -51,6 +56,42 @@ window.__eyeEngineUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscri
     }
     console.log("[eye]", line);
   };
+
+  // ---------------------------------------------------------------- badge
+
+  let badgeEl = null;
+
+  function badge() {
+    if (!document.documentElement) return;
+    if (!badgeEl || !badgeEl.isConnected) {
+      badgeEl = document.createElement("div");
+      badgeEl.id = "__eye_badge";
+      badgeEl.style.cssText = [
+        "position:fixed",
+        "left:6px",
+        "top:6px",
+        "z-index:2147483647",
+        "font:600 10px/1.25 ui-monospace,Menlo,monospace",
+        "color:#22dc78",
+        "background:rgba(0,0,0,.62)",
+        "padding:2px 5px",
+        "border-radius:4px",
+        "pointer-events:none",
+        "max-width:72vw",
+        "white-space:pre-wrap",
+        "text-shadow:0 1px 2px #000",
+      ].join(";");
+      document.documentElement.appendChild(badgeEl);
+    }
+    const lines = [
+      `eye ${EYE.status}`,
+      EYE.source ? `src ${EYE.source}` : "",
+      EYE.fen ? EYE.fen.split(" ").slice(0, 2).join(" ") : "",
+      EYE.moves.length ? EYE.moves.map((m) => m.uci).join(" ") : "",
+      EYE.lastLog ? `> ${EYE.lastLog}` : "",
+    ].filter(Boolean);
+    badgeEl.textContent = lines.join("\n");
+  }
 
   // ---------------------------------------------------------------- board
 
@@ -632,6 +673,7 @@ window.__eyeEngineUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscri
   let lastHintScan = 0;
   let pendingFen = "";
   let pendingSince = 0;
+  let badgeAt = 0;
 
   function setSource(next) {
     if (EYE.source === next) return;
@@ -712,6 +754,11 @@ window.__eyeEngineUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscri
     requestAnimationFrame(tick);
     keepArrowsPlaced();
 
+    if (performance.now() - badgeAt > 300) {
+      badgeAt = performance.now();
+      badge();
+    }
+
     const state = scanOnce();
     if (!state) return;
 
@@ -730,8 +777,10 @@ window.__eyeEngineUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscri
   }
 
   function boot() {
+    log("boot", EYE.version);
     Engine.boot();
     tick();
+    badge();
     new MutationObserver(() => {}).observe(document.documentElement, {
       subtree: true,
       childList: true,
