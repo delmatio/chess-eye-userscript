@@ -1,17 +1,20 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      1.1.0
+// @version      1.2.0
 // @description  Reads the board, runs Stockfish, draws the three best moves
 // @author       killywilliy
 // @match        https://taketaketake.com/*
 // @match        https://*.taketaketake.com/*
+// @updateURL    https://raw.githubusercontent.com/delmatio/chess-eye-userscript/main/eye.user.js
+// @downloadURL  https://raw.githubusercontent.com/delmatio/chess-eye-userscript/main/eye.user.js
 // @run-at       document-start
 // @grant        none
 // @noframes
 // ==/UserScript==
 
 window.__eyeEngineUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscript@main/engine.js";
+window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d36";
 
 // ChessEye reader. Injected at documentStart into the main frame.
 //
@@ -57,8 +60,54 @@ window.__eyeEngineUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscri
     console.log("[eye]", line);
   };
 
-  // ---------------------------------------------------------------- badge
+  // ---------------------------------------------------------------- report
 
+  // Remote eyes for the bench: the phone has no console we can read from
+  // Windows, so the script posts its own state to a throwaway endpoint.
+  let reportAt = 0;
+
+  function report(reason) {
+    const url = window.__eyeReportUrl;
+    if (!url) return;
+    const now = performance.now();
+    if (now - reportAt < 2500) return;
+    reportAt = now;
+
+    let body;
+    try {
+      body = JSON.stringify({
+        reason,
+        href: String(location.href),
+        status: EYE.status,
+        source: EYE.source,
+        fen: EYE.fen,
+        turn: EYE.turn,
+        flipped: EYE.flipped,
+        moves: EYE.moves.map((m) => m.uci),
+        board: EYE.board
+          ? String(EYE.board.tagName).toLowerCase() + "." + String(EYE.board.className).slice(0, 50)
+          : null,
+        log: EYE.log.slice(-10),
+        view: String(window.innerWidth) + "x" + String(window.innerHeight),
+        ua: navigator.userAgent,
+      });
+    } catch (error) {
+      return;
+    }
+
+    try {
+      fetch(url, {
+        method: "POST",
+        mode: "no-cors",
+        headers: { "Content-Type": "text/plain" },
+        body,
+      }).catch(() => {});
+    } catch (_) {
+      /* network is a luxury */
+    }
+  }
+
+  // ---------------------------------------------------------------- badge
   let badgeEl = null;
 
   function badge() {
@@ -510,6 +559,7 @@ window.__eyeEngineUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscri
       EYE.status = "ready";
       drawArrows();
       log("moves", EYE.moves.map((m) => `${m.uci} ${m.score ?? "M" + m.mate}`).join(" | "));
+      report("moves");
     },
 
     analyse(fen, force) {
@@ -757,6 +807,7 @@ window.__eyeEngineUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscri
     if (performance.now() - badgeAt > 300) {
       badgeAt = performance.now();
       badge();
+      report("tick");
     }
 
     const state = scanOnce();
