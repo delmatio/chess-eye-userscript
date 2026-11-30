@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      1.2.0
+// @version      1.3.0
 // @description  Reads the board, runs Stockfish, draws the three best moves
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -65,6 +65,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
   // Remote eyes for the bench: the phone has no console we can read from
   // Windows, so the script posts its own state to a throwaway endpoint.
   let reportAt = 0;
+  let dumpOnce = false;
 
   function report(reason) {
     const url = window.__eyeReportUrl;
@@ -85,12 +86,18 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
         flipped: EYE.flipped,
         moves: EYE.moves.map((m) => m.uci),
         board: EYE.board
-          ? String(EYE.board.tagName).toLowerCase() + "." + String(EYE.board.className).slice(0, 50)
+          ? String(EYE.board.tagName).toLowerCase() + "." + String(EYE.board.className).slice(0, 80)
           : null,
+        dump: !dumpOnce && EYE.board ? fiberDump(EYE.board, 34) : null,
+        canvases: Array.from(document.querySelectorAll("canvas")).slice(0, 4).map((c) => {
+          const r = c.getBoundingClientRect();
+          return String(c.width) + "x" + String(c.height) + "@" + Math.round(r.width) + "x" + Math.round(r.height) + "." + String(c.className).slice(0, 40);
+        }),
         log: EYE.log.slice(-10),
         view: String(window.innerWidth) + "x" + String(window.innerHeight),
         ua: navigator.userAgent,
       });
+      if (EYE.board) dumpOnce = true;
     } catch (error) {
       return;
     }
@@ -251,6 +258,70 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     if (props.playerColor === "b" || props.playerColor === "black") return true;
     if (props.playerColor === "w" || props.playerColor === "white") return false;
     return null;
+  }
+
+  // Diagnostics: the phone has no devtools we can reach, so the script
+  // describes its own React tree and ships it to the report endpoint.
+  function fiberDump(el, limit) {
+    const out = [];
+    let fiber = fiberOf(el);
+    let depth = 0;
+    while (fiber && depth++ < (limit || 40)) {
+      const props = fiber.memoizedProps || fiber.pendingProps;
+      const row = { d: depth, type: null, keys: [], state: [] };
+      try {
+        const t = fiber.type;
+        row.type =
+          typeof t === "string"
+            ? t
+            : (t && (t.displayName || t.name)) || (t && t.$$typeof ? "memo/forward" : String(t));
+      } catch (_) {
+        row.type = "?";
+      }
+      if (props && typeof props === "object") {
+        row.keys = Object.keys(props).slice(0, 14);
+        for (const key of row.keys) {
+          let value;
+          try {
+            value = props[key];
+          } catch (_) {
+            continue;
+          }
+          if (typeof value === "string") {
+            row[key] = value.length > 60 ? value.slice(0, 60) + "…" : value;
+          } else if (typeof value === "number" || typeof value === "boolean") {
+            row[key] = value;
+          } else if (Array.isArray(value)) {
+            row[key] = "array[" + value.length + "]";
+          } else if (value && typeof value === "object") {
+            const methods = Object.keys(value).filter((k) => typeof value[k] === "function").slice(0, 8);
+            row[key] = "obj{" + Object.keys(value).slice(0, 8).join(",") + "}" + (methods.length ? " fn:" + methods.join(",") : "");
+          }
+        }
+      }
+
+      // Hooks: useState/useMemo values hide here, that is where a live game
+      // object usually lives when props stay generic.
+      let hook = fiber.memoizedState;
+      let h = 0;
+      while (hook && h++ < 12) {
+        const st = hook.memoizedState;
+        if (typeof st === "string") {
+          row.state.push("s:" + (st.length > 70 ? st.slice(0, 70) + "…" : st));
+        } else if (typeof st === "number" || typeof st === "boolean") {
+          row.state.push("v:" + String(st));
+        } else if (st && typeof st === "object") {
+          const methods = Object.keys(st).filter((k) => typeof st[k] === "function").slice(0, 8);
+          const fields = Object.keys(st).slice(0, 8);
+          row.state.push("o{" + fields.join(",") + "}" + (methods.length ? " fn:" + methods.join(",") : ""));
+        }
+        hook = hook.next;
+      }
+
+      out.push(row);
+      fiber = fiber.return;
+    }
+    return out;
   }
 
   // Walk up the React tree from the board element. The nearest component that
