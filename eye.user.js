@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      1.3.0
+// @version      1.4.0
 // @description  Reads the board, runs Stockfish, draws the three best moves
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -324,9 +324,129 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     return out;
   }
 
+  // taketaketake.com keeps the live game in a chessboard actor:
+  // fiber props.game.getTree().positions[id] = { pieces: [{square,color,role}],
+  // chess: {sideToMove, castlingRights, enPassant, halfmoves, fullmoves} }.
+  // square is rank * 8 + file with a1 = 0.
+  const PIECE_LETTER = {
+    pawn: "p",
+    knight: "n",
+    bishop: "b",
+    rook: "r",
+    queen: "q",
+    king: "k",
+  };
+
+  function findTakeGame(el) {
+    let fiber = fiberOf(el);
+    let depth = 0;
+    while (fiber && depth++ < 60) {
+      const props = fiber.memoizedProps || fiber.pendingProps;
+      if (props && props.game && typeof props.game.getTree === "function") return props.game;
+      fiber = fiber.return;
+    }
+    return null;
+  }
+
+  function takeFen(game) {
+    const tree = game.getTree();
+    if (!tree || !tree.positions) return null;
+    const ids = Object.keys(tree.positions);
+    if (!ids.length) return null;
+
+    // The live position is the deepest ply; playback rewinds are rare enough
+    // that max-ply is the honest answer here.
+    let best = null;
+    let bestPly = -1;
+    for (const id of ids) {
+      const pos = tree.positions[id];
+      if (!pos || !pos.pieces) continue;
+      const ply = typeof pos.plyIndexOrInit === "number" ? pos.plyIndexOrInit : 0;
+      if (ply > bestPly) {
+        best = pos;
+        bestPly = ply;
+      }
+    }
+    if (!best) return null;
+
+    const board = new Array(64).fill(null);
+    for (const piece of best.pieces) {
+      if (piece.captured) continue;
+      const letter = PIECE_LETTER[piece.role];
+      if (!letter) continue;
+      const square = piece.square;
+      if (square < 0 || square > 63) continue;
+      board[square] = piece.color === "white" ? letter.toUpperCase() : letter;
+    }
+
+    // FEN ranks run 8 -> 1, so walk ranks downward.
+    const rows = [];
+    for (let rank = 7; rank >= 0; rank--) {
+      let row = "";
+      let empty = 0;
+      for (let file = 0; file < 8; file++) {
+        const cell = board[rank * 8 + file];
+        if (cell) {
+          if (empty) {
+            row += String(empty);
+            empty = 0;
+          }
+          row += cell;
+        } else {
+          empty++;
+        }
+      }
+      if (empty) row += String(empty);
+      rows.push(row);
+    }
+
+    const chess = best.chess || {};
+    const side = chess.sideToMove === "black" ? "b" : "w";
+
+    // Castling rights arrive as king/rook squares, not FEN letters, so derive
+    // them from the pieces that are actually still home.
+    let rights = "";
+    const kingHome = (color) => board[color === "w" ? 4 : 60];
+    const rookHome = (color, kingside) =>
+      board[color === "w" ? (kingside ? 7 : 0) : kingside ? 63 : 56];
+    if (kingHome("w") === "K") {
+      if (rookHome("w", true) === "R") rights += "K";
+      if (rookHome("w", false) === "R") rights += "Q";
+    }
+    if (kingHome("b") === "k") {
+      if (rookHome("b", true) === "r") rights += "k";
+      if (rookHome("b", false) === "r") rights += "q";
+    }
+    if (!rights) rights = "-";
+
+    let ep = "-";
+    if (typeof chess.enPassant === "string" && /^[a-h][36]$/.test(chess.enPassant)) {
+      ep = chess.enPassant;
+    } else if (typeof chess.enPassant === "number" && chess.enPassant >= 0 && chess.enPassant < 64) {
+      ep = "abcdefgh"[chess.enPassant % 8] + String(Math.floor(chess.enPassant / 8) + 1);
+    }
+
+    const half = Number.isFinite(chess.halfmoves) ? chess.halfmoves : 0;
+    const full = Number.isFinite(chess.fullmoves) ? chess.fullmoves : 1;
+
+    const flipped = game.orientation === "blackDown" || game.playerColor === "black";
+    return { fen: `${rows.join("/")} ${side} ${rights} ${ep} ${half} ${full}`, flipped };
+  }
+
   // Walk up the React tree from the board element. The nearest component that
   // knows the position wins: that is the live one, parents may hold the start.
   function readReactState(el) {
+    const game = findTakeGame(el);
+    if (game) {
+      try {
+        const take = takeFen(game);
+        if (take && looksFen(take.fen)) {
+          return { fen: take.fen, flipped: take.flipped };
+        }
+      } catch (_) {
+        /* fall through to the generic walk */
+      }
+    }
     let fiber = fiberOf(el);
     let depth = 0;
     let flipped = null;
@@ -918,6 +1038,8 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     gridToFen,
     moverColor,
     readReactState,
+    findTakeGame,
+    takeFen,
     scanOnce,
   };
 
