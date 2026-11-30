@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      1.4.0
+// @version      1.5.0
 // @description  Reads the board, runs Stockfish, draws the three best moves
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -116,9 +116,24 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
 
   // ---------------------------------------------------------------- badge
   let badgeEl = null;
+  let readySince = 0;
 
   function badge() {
     if (!document.documentElement) return;
+
+    // Once arrows are on the board the badge has done its job: fade it out and
+    // leave the game alone. Anything that breaks brings it straight back.
+    const ok = EYE.status === "ready" && EYE.moves.length > 0;
+    if (ok) {
+      if (!readySince) readySince = performance.now();
+      if (performance.now() - readySince > 5000) {
+        if (badgeEl) badgeEl.style.display = "none";
+        return;
+      }
+    } else {
+      readySince = 0;
+    }
+
     if (!badgeEl || !badgeEl.isConnected) {
       badgeEl = document.createElement("div");
       badgeEl.id = "__eye_badge";
@@ -139,6 +154,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
       ].join(";");
       document.documentElement.appendChild(badgeEl);
     }
+    badgeEl.style.display = "block";
     const lines = [
       `eye ${EYE.status}`,
       EYE.source ? `src ${EYE.source}` : "",
