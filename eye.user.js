@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      1.5.0
+// @version      1.6.0
 // @description  Reads the board, runs Stockfish, draws the three best moves
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -370,20 +370,20 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     const ids = Object.keys(tree.positions);
     if (!ids.length) return null;
 
-    // The live position is the deepest ply; playback rewinds are rare enough
-    // that max-ply is the honest answer here.
-    let best = null;
-    let bestPly = -1;
-    for (const id of ids) {
-      const pos = tree.positions[id];
-      if (!pos || !pos.pieces) continue;
-      const ply = typeof pos.plyIndexOrInit === "number" ? pos.plyIndexOrInit : 0;
-      if (ply > bestPly) {
-        best = pos;
-        bestPly = ply;
-      }
+    // Positions come in two shapes: early ones carry a numeric plyIndexOrInit,
+    // later ones ("pos-...") carry nothing. Depth is therefore not usable, and
+    // insertion order is: walk from the root down the last child each time.
+    let node = tree.positions[tree.rootId] || tree.positions[ids[0]];
+    let guard = 0;
+    while (node && node.childIds && node.childIds.length && guard++ < 400) {
+      const next = tree.positions[node.childIds[node.childIds.length - 1]];
+      if (!next) break;
+      node = next;
     }
-    if (!best) return null;
+
+    // Fallback for shapes we do not recognise: the last inserted position.
+    const best = node && node.pieces ? node : tree.positions[ids[ids.length - 1]];
+    if (!best || !best.pieces) return null;
 
     const board = new Array(64).fill(null);
     for (const piece of best.pieces) {
