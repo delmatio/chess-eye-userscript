@@ -14,7 +14,7 @@
 // ==/UserScript==
 
 window.__eyeEngineUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscript@main/engine.js";
-window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d36";
+window.__eyeReportUrl = "";
 
 // ChessEye reader. Injected at documentStart into the main frame.
 //
