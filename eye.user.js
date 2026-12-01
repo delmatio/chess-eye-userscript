@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      1.6.0
+// @version      1.7.0
 // @description  Reads the board, runs Stockfish, draws the three best moves
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -45,6 +45,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     rect: null,
     lastLog: "",
     log: [],
+    hidden: false,
   });
 
   const log = (...parts) => {
@@ -120,6 +121,10 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
 
   function badge() {
     if (!document.documentElement) return;
+    if (EYE.hidden) {
+      if (badgeEl) badgeEl.style.display = "none";
+      return;
+    }
 
     // Once arrows are on the board the badge has done its job: fade it out and
     // leave the game alone. Anything that breaks brings it straight back.
@@ -445,7 +450,9 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     const half = Number.isFinite(chess.halfmoves) ? chess.halfmoves : 0;
     const full = Number.isFinite(chess.fullmoves) ? chess.fullmoves : 1;
 
-    const flipped = game.orientation === "blackDown" || game.playerColor === "black";
+    // Only the board's own orientation decides the mirror. playerColor is a
+    // different thing: a black player can still watch a white-down board.
+    const flipped = game.orientation === "blackDown" || game.flipped === true;
     return { fen: `${rows.join("/")} ${side} ${rights} ${ep} ${half} ${full}`, flipped };
   }
 
@@ -822,6 +829,11 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
 
   function drawArrows() {
     const board = EYE.board;
+    if (EYE.hidden) {
+      const layer = document.getElementById("__eye_layer");
+      if (layer) layer.replaceChildren();
+      return;
+    }
     if (!board || !EYE.moves.length) return;
 
     const rect = board.getBoundingClientRect();
@@ -1034,8 +1046,61 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     }
   }
 
+  // Three-finger triple tap hides the whole overlay; the same gesture brings
+  // it back. Fingers land on the board, so this listens in the capture phase
+  // and never blocks the site's own touches.
+  let tapTimes = [];
+  let tapArmed = false;
+
+  function installHudToggle() {
+    if (tapArmed) return;
+    tapArmed = true;
+
+    const onStart = (event) => {
+      if (!event.touches || event.touches.length !== 3) return;
+      const now = performance.now();
+      tapTimes = tapTimes.filter((t) => now - t < 900);
+      tapTimes.push(now);
+      if (tapTimes.length < 3) return;
+
+      tapTimes = [];
+      EYE.hidden = !EYE.hidden;
+      log("hud", EYE.hidden ? "hidden" : "shown");
+
+      if (EYE.hidden) {
+        const layer = document.getElementById("__eye_layer");
+        if (layer) layer.replaceChildren();
+        if (badgeEl) badgeEl.style.display = "none";
+      } else {
+        badge();
+        drawArrows();
+      }
+    };
+
+    if (typeof window.addEventListener !== "function") return;
+
+    window.addEventListener("touchstart", onStart, { passive: true, capture: true });
+    // Desktop testing path: same gesture with the control key held.
+    window.addEventListener("keydown", (event) => {
+      if (event.key.toLowerCase() === "h" && event.ctrlKey && event.shiftKey) {
+        event.preventDefault();
+        EYE.hidden = !EYE.hidden;
+        log("hud", EYE.hidden ? "hidden" : "shown");
+        if (EYE.hidden) {
+          const layer = document.getElementById("__eye_layer");
+          if (layer) layer.replaceChildren();
+          if (badgeEl) badgeEl.style.display = "none";
+        } else {
+          badge();
+          drawArrows();
+        }
+      }
+    });
+  }
+
   function boot() {
     log("boot", EYE.version);
+    installHudToggle();
     Engine.boot();
     tick();
     badge();
