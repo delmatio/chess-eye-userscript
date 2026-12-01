@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      1.8.0
-// @description  Reads the board, runs Stockfish, draws the three best moves
+// @version      1.9.0
+// @description  Reads the board, runs Stockfish, draws move arrows with pick/score
 // @author       killywilliy
 // @match        https://taketaketake.com/*
 // @match        https://*.taketaketake.com/*
@@ -29,39 +29,19 @@ window.__eyeReportUrl = "";
 
   const DEPTH = 12;
   const MOVETIME = 1500;
-  const COLORS = ["#22dc78", "#ffd23c", "#ff8228"];
+  const COLORS = ["#35e08a", "#ffd75e", "#ff8a4c"];
 
-  // Legit mode: the engine still knows the truth, but the arrow you follow is
-  // picked from a weighted pool around the best move, so the game does not
-  // read as a stockfish transcript. top = raw best, soft = tight pool,
-  // legit = wide pool with an occasional deliberate dip.
-  const MODES = ["top", "legit", "soft"];
-  const MODE_LABEL = { top: "TOP", legit: "LEGIT", soft: "SOFT" };
-
-  const LEGIT = {
-    mode: readMode(),
-    fen: null,
-    pick: null,
-    count: 0,
+  // The picker leans on the top three but does not worship the first one: a
+  // move within `allowance` centipawns can take it, and every `dipEvery`
+  // positions the pool widens for one deliberately human-looking choice.
+  const PICK = {
+    allowance: 90,
+    dipAllowance: 180,
+    dipEvery: 9,
+    temperature: 38,
   };
 
-  function readMode() {
-    try {
-      const saved = localStorage.getItem("__eye_mode");
-      if (MODES.indexOf(saved) >= 0) return saved;
-    } catch (_) {
-      /* private mode, no storage */
-    }
-    return "legit";
-  }
-
-  function writeMode() {
-    try {
-      localStorage.setItem("__eye_mode", LEGIT.mode);
-    } catch (_) {
-      /* private mode, no storage */
-    }
-  }
+  const LEGIT = { fen: null, pick: null, count: 0 };
 
   const FILES = "abcdefgh";
   const FEN_SHAPE = /^[rnbqkpRNBQKP1-8]+(\/[rnbqkpRNBQKP1-8]+){7} [wb] /;
@@ -198,7 +178,7 @@ window.__eyeReportUrl = "";
     }
     badgeEl.style.display = "block";
     const lines = [
-      `eye ${EYE.status} · ${MODE_LABEL[LEGIT.mode]}`,
+      `eye ${EYE.status}`,
       EYE.source ? `src ${EYE.source}` : "",
       EYE.fen ? EYE.fen.split(" ").slice(0, 5).join(" ") : "",
       EYE.fen ? `turn=${EYE.fen.split(" ")[1]} flip=${EYE.flipped}${EYE.flipOverride === null ? "" : " (manual)"} orient=${EYE.orientation || "?"}` : "",
@@ -756,15 +736,13 @@ window.__eyeReportUrl = "";
   function chooseMove(ordered, fen) {
     const best = ordered[0];
     if (!best) return null;
-    if (LEGIT.mode === "top") return best;
     if (LEGIT.fen === fen && LEGIT.pick) {
       const kept = ordered.find((m) => m.uci === LEGIT.pick);
       if (kept) return kept;
     }
 
     const bestCp = cpOf(best);
-    const allowance = LEGIT.mode === "soft" ? 40 : 90;
-    const pool = ordered.filter((m) => bestCp - cpOf(m) <= allowance);
+    const pool = ordered.filter((m) => bestCp - cpOf(m) <= PICK.allowance);
     if (pool.length < 2) {
       LEGIT.fen = fen;
       LEGIT.pick = best.uci;
@@ -772,10 +750,10 @@ window.__eyeReportUrl = "";
     }
 
     LEGIT.count += 1;
-    const dip = LEGIT.mode === "legit" && LEGIT.count % 9 === 0;
-    const widened = dip ? ordered.filter((m) => bestCp - cpOf(m) <= allowance * 2) : pool;
+    const dip = LEGIT.count % PICK.dipEvery === 0;
+    const widened = dip ? ordered.filter((m) => bestCp - cpOf(m) <= PICK.dipAllowance) : pool;
     const candidates = widened.length ? widened : pool;
-    const temperature = LEGIT.mode === "soft" ? 14 : dip ? 70 : 38;
+    const temperature = dip ? PICK.temperature * 1.8 : PICK.temperature;
 
     const weights = candidates.map((m) => Math.exp(-Math.max(0, bestCp - cpOf(m)) / temperature));
     const total = weights.reduce((a, b) => a + b, 0);
@@ -949,24 +927,32 @@ window.__eyeReportUrl = "";
     }, 1100);
   }
 
-  function cycleMode() {
-    const next = MODES[(MODES.indexOf(LEGIT.mode) + 1) % MODES.length];
-    LEGIT.mode = next;
+  function reroll() {
     LEGIT.fen = null;
     LEGIT.pick = null;
-    writeMode();
-    log("mode", next);
-    toast(`mode ${MODE_LABEL[next]}`);
+    if (EYE.moves.length) {
+      const ordered = EYE.moves.slice().sort((a, b) => cpOf(b) - cpOf(a));
+      const rolled = chooseMove(ordered, null);
+      if (rolled) {
+        EYE.pick = rolled.uci;
+        EYE.moves = [rolled].concat(EYE.moves.filter((m) => m !== rolled));
+        drawArrows();
+        log("reroll", rolled.uci);
+        toast(`reroll ${rolled.uci}`);
+      }
+    }
     if (EYE.fen) Engine.analyse(EYE.fen, true);
   }
+
 
   function ensureStyle() {
     if (document.getElementById("__eye_style")) return;
     const style = document.createElement("style");
     style.id = "__eye_style";
-    style.textContent =
-      "@keyframes __eyeIn{from{opacity:0;transform:translateY(2px)}to{opacity:1;transform:none}}" +
-      "#__eye_layer svg{animation:__eyeIn .18s ease-out}";
+    style.textContent = [
+      "@keyframes __eyeIn{from{opacity:0;transform:translate(var(--tx,0px),var(--ty,0px))}to{opacity:1;transform:translate(0,0)}}",
+      "#__eye_layer svg>g{animation:__eyeIn .24s cubic-bezier(.22,.9,.24,1) both}",
+    ].join("");
     (document.head || document.documentElement).appendChild(style);
   }
 
@@ -1016,11 +1002,20 @@ window.__eyeReportUrl = "";
     const root = ensureLayer();
     root.replaceChildren();
 
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("width", String(Math.round(rect.width)));
-    svg.setAttribute("height", String(Math.round(rect.height)));
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    const w = Math.round(rect.width);
+    const h = Math.round(rect.height);
+    svg.setAttribute("width", String(w));
+    svg.setAttribute("height", String(h));
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
     svg.style.cssText = `position:absolute;left:${Math.round(rect.left)}px;top:${Math.round(rect.top)}px;overflow:visible`;
-    const ns = svg.namespaceURI;
+    const defs = document.createElementNS(ns, "defs");
+    svg.appendChild(defs);
+
+    const lx = (x) => x - rect.left;
+    const ly = (y) => y - rect.top;
+    const pts = (list) => list.map(([x, y]) => `${lx(x).toFixed(1)},${ly(y).toFixed(1)}`).join(" ");
 
     EYE.moves.forEach((move, index) => {
       if (!/^[a-h][1-8][a-h][1-8]/.test(move.uci)) return;
@@ -1040,104 +1035,163 @@ window.__eyeReportUrl = "";
       const uy = dy / length;
       const px = -uy;
       const py = ux;
-      const tail = { x: from.x + ux * cell * 0.22, y: from.y + uy * cell * 0.22 };
-      const headLen = Math.min(cell * (strong ? 0.36 : 0.30), length * 0.42);
-      const half = Math.min(cell * (strong ? 0.21 : 0.16), length * 0.28);
-      const tip = { x: to.x + ux * cell * 0.06, y: to.y + uy * cell * 0.06 };
-      const baseX = tip.x - ux * headLen;
-      const baseY = tip.y - uy * headLen;
-      const shaftEnd = { x: baseX + ux * headLen * 0.15, y: baseY + uy * headLen * 0.15 };
-      const width = cell * (strong ? 0.19 : 0.13);
-      const alpha = strong ? 0.92 : 0.7;
-      const nx = (x) => String(x - rect.left);
-      const ny = (y) => String(y - rect.top);
 
-      const line = (x1, y1, x2, y2, w, op) => {
-        const el = document.createElementNS(ns, "line");
-        el.setAttribute("x1", nx(x1));
-        el.setAttribute("y1", ny(y1));
-        el.setAttribute("x2", nx(x2));
-        el.setAttribute("y2", ny(y2));
-        el.setAttribute("stroke", color);
-        el.setAttribute("stroke-width", String(w));
-        el.setAttribute("stroke-linecap", "round");
-        el.setAttribute("opacity", String(op));
-        svg.appendChild(el);
-        return el;
+      const headLen = Math.min(cell * (strong ? 0.40 : 0.32), length * 0.44);
+      const headHalf = Math.min(cell * (strong ? 0.235 : 0.19), length * 0.30);
+      const tail = { x: from.x + ux * cell * 0.20, y: from.y + uy * cell * 0.20 };
+      const tip = { x: to.x + ux * cell * 0.04, y: to.y + uy * cell * 0.04 };
+      const neck = { x: tip.x - ux * headLen, y: tip.y - uy * headLen };
+      const shaftEnd = { x: neck.x + ux * headLen * 0.22, y: neck.y + uy * headLen * 0.22 };
+      const w1 = cell * (strong ? 0.175 : 0.125);
+      const w2 = w1 * 0.86;
+
+      const g = document.createElementNS(ns, "g");
+      g.style.setProperty("--tx", `${(-ux * cell * 0.14).toFixed(1)}px`);
+      g.style.setProperty("--ty", `${(-uy * cell * 0.14).toFixed(1)}px`);
+      g.setAttribute("opacity", strong ? "1" : "0.82");
+
+      const gradId = `__eye_grad_${index}`;
+      const grad = document.createElementNS(ns, "linearGradient");
+      grad.setAttribute("id", gradId);
+      grad.setAttribute("gradientUnits", "userSpaceOnUse");
+      grad.setAttribute("x1", String(lx(tail.x)));
+      grad.setAttribute("y1", String(ly(tail.y)));
+      grad.setAttribute("x2", String(lx(tip.x)));
+      grad.setAttribute("y2", String(ly(tip.y)));
+      const stop = (offset, op) => {
+        const s = document.createElementNS(ns, "stop");
+        s.setAttribute("offset", offset);
+        s.setAttribute("stop-color", color);
+        s.setAttribute("stop-opacity", String(op));
+        return s;
       };
+      grad.appendChild(stop("0", "0.55"));
+      grad.appendChild(stop("1", "1"));
+      defs.appendChild(grad);
 
-      // Soft halo under the move we actually recommend: cheap, no filters.
-      if (strong) line(tail.x, tail.y, shaftEnd.x, shaftEnd.y, width * 1.9, 0.16);
-      line(tail.x, tail.y, shaftEnd.x, shaftEnd.y, width, alpha);
+      const shaftPoints = [
+        [tail.x + px * w1, tail.y + py * w1],
+        [shaftEnd.x + px * w2, shaftEnd.y + py * w2],
+        [shaftEnd.x - px * w2, shaftEnd.y - py * w2],
+        [tail.x - px * w1, tail.y - py * w1],
+      ];
+      const headPoints = [
+        [tip.x, tip.y],
+        [neck.x + px * headHalf, neck.y + py * headHalf],
+        [neck.x - px * headHalf, neck.y - py * headHalf],
+      ];
 
-      const head = document.createElementNS(ns, "polygon");
-      head.setAttribute(
-        "points",
-        [
-          [tip.x, tip.y],
-          [baseX + px * half, baseY + py * half],
-          [baseX - px * half, baseY - py * half],
-        ]
-          .map(([x, y]) => `${(x - rect.left).toFixed(1)},${(y - rect.top).toFixed(1)}`)
-          .join(" ")
-      );
-      head.setAttribute("fill", color);
-      head.setAttribute("opacity", String(alpha));
-      svg.appendChild(head);
-
-      // Ring on the landing square, recommended move only.
+      // Landing square wash first: it reads as the target before the arrow does.
       if (strong) {
-        const ring = document.createElementNS(ns, "circle");
-        ring.setAttribute("cx", nx(to.x));
-        ring.setAttribute("cy", ny(to.y));
-        ring.setAttribute("r", String(cell * 0.34));
-        ring.setAttribute("fill", "none");
-        ring.setAttribute("stroke", color);
-        ring.setAttribute("stroke-width", String(Math.max(2, cell * 0.045)));
-        ring.setAttribute("opacity", "0.55");
-        svg.appendChild(ring);
+        const wash = document.createElementNS(ns, "rect");
+        wash.setAttribute("x", String(lx(to.x - cell / 2 + cell * 0.04)));
+        wash.setAttribute("y", String(ly(to.y - cell / 2 + cell * 0.04)));
+        wash.setAttribute("width", String(cell * 0.92));
+        wash.setAttribute("height", String(cell * 0.92));
+        wash.setAttribute("rx", String(cell * 0.12));
+        wash.setAttribute("fill", color);
+        wash.setAttribute("opacity", "0.13");
+        g.appendChild(wash);
       }
 
-      const pill = (x, y, r, text, fillText) => {
-        const dot = document.createElementNS(ns, "circle");
-        dot.setAttribute("cx", nx(x));
-        dot.setAttribute("cy", ny(y));
-        dot.setAttribute("r", String(r));
-        dot.setAttribute("fill", color);
-        dot.setAttribute("opacity", String(strong ? 0.95 : 0.7));
-        svg.appendChild(dot);
-        const t = document.createElementNS(ns, "text");
-        t.setAttribute("x", nx(x));
-        t.setAttribute("y", ny(y));
-        t.setAttribute("fill", fillText);
-        t.setAttribute("font-size", String(Math.round(r * 1.35)));
-        t.setAttribute("font-weight", "800");
-        t.setAttribute("font-family", "ui-monospace, Menlo, monospace");
-        t.setAttribute("text-anchor", "middle");
-        t.setAttribute("dominant-baseline", "central");
-        t.textContent = text;
-        svg.appendChild(t);
-      };
+      // Wide translucent copy = glow without an SVG filter to pay for.
+      if (strong) {
+        const glowShaft = document.createElementNS(ns, "polygon");
+        glowShaft.setAttribute(
+          "points",
+          pts([
+            [tail.x + px * w1 * 1.9, tail.y + py * w1 * 1.9],
+            [shaftEnd.x + px * w2 * 1.9, shaftEnd.y + py * w2 * 1.9],
+            [shaftEnd.x - px * w2 * 1.9, shaftEnd.y - py * w2 * 1.9],
+            [tail.x - px * w1 * 1.9, tail.y - py * w1 * 1.9],
+          ])
+        );
+        glowShaft.setAttribute("fill", color);
+        glowShaft.setAttribute("opacity", "0.16");
+        g.appendChild(glowShaft);
 
-      // Badges ride the destination, not the origin: three candidate moves
-      // often share a tail and would pile up there.
-      pill(to.x + cell * 0.28, to.y - cell * 0.28, cell * 0.135, String(index + 1), "#0b0d10");
+        const glowHead = document.createElementNS(ns, "polygon");
+        glowHead.setAttribute(
+          "points",
+          pts([
+            [tip.x + ux * cell * 0.06, tip.y + uy * cell * 0.06],
+            [neck.x + px * headHalf * 1.45, neck.y + py * headHalf * 1.45],
+            [neck.x - px * headHalf * 1.45, neck.y - py * headHalf * 1.45],
+          ])
+        );
+        glowHead.setAttribute("fill", color);
+        glowHead.setAttribute("opacity", "0.16");
+        g.appendChild(glowHead);
+      }
 
+      const shaft = document.createElementNS(ns, "polygon");
+      shaft.setAttribute("points", pts(shaftPoints));
+      shaft.setAttribute("fill", `url(#${gradId})`);
+      g.appendChild(shaft);
+
+      const head = document.createElementNS(ns, "polygon");
+      head.setAttribute("points", pts(headPoints));
+      head.setAttribute("fill", `url(#${gradId})`);
+      g.appendChild(head);
+
+      const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+
+      // Rank badge: top-right corner of the landing square.
+      const bx = clamp(to.x + cell * 0.27, cell * 0.22, rect.width - cell * 0.22);
+      const by = clamp(to.y - cell * 0.27, cell * 0.22, rect.height - cell * 0.22);
+      const badgeCircle = document.createElementNS(ns, "circle");
+      badgeCircle.setAttribute("cx", String(lx(bx)));
+      badgeCircle.setAttribute("cy", String(ly(by)));
+      badgeCircle.setAttribute("r", String(cell * 0.135));
+      badgeCircle.setAttribute("fill", color);
+      badgeCircle.setAttribute("opacity", strong ? "0.95" : "0.72");
+      g.appendChild(badgeCircle);
+
+      const badgeText = document.createElementNS(ns, "text");
+      badgeText.setAttribute("x", String(lx(bx)));
+      badgeText.setAttribute("y", String(ly(by)));
+      badgeText.setAttribute("fill", "#0b0d10");
+      badgeText.setAttribute("font-size", String(Math.round(cell * 0.185)));
+      badgeText.setAttribute("font-weight", "800");
+      badgeText.setAttribute("font-family", "ui-monospace, Menlo, monospace");
+      badgeText.setAttribute("text-anchor", "middle");
+      badgeText.setAttribute("dominant-baseline", "central");
+      badgeText.textContent = String(index + 1);
+      g.appendChild(badgeText);
+
+      // Eval chip: bottom-left corner, on a dark plate so it survives any board.
       const score = move.kind === "mate" ? `#${move.mate}` : (move.score ?? 0).toFixed(1);
-      const label = document.createElementNS(ns, "text");
-      label.setAttribute("x", nx(to.x - cell * 0.30));
-      label.setAttribute("y", ny(to.y + cell * 0.30));
-      label.setAttribute("fill", color);
-      label.setAttribute("font-size", String(Math.round(cell * (strong ? 0.26 : 0.21))));
-      label.setAttribute("font-weight", "700");
-      label.setAttribute("font-family", "ui-monospace, Menlo, monospace");
-      label.setAttribute("text-anchor", "middle");
-      label.setAttribute("dominant-baseline", "central");
-      label.setAttribute("paint-order", "stroke");
-      label.setAttribute("stroke", "rgba(0,0,0,0.6)");
-      label.setAttribute("stroke-width", "3");
-      label.textContent = score;
-      svg.appendChild(label);
+      const fontSize = Math.round(cell * (strong ? 0.235 : 0.195));
+      const chipW = Math.max(cell * 0.42, score.length * fontSize * 0.66 + cell * 0.14);
+      const chipH = fontSize * 1.5;
+      const cx = clamp(to.x - cell * 0.28, cell * 0.5, rect.width - cell * 0.5);
+      const cy = clamp(to.y + cell * 0.27, cell * 0.5, rect.height - cell * 0.5);
+
+      const chip = document.createElementNS(ns, "rect");
+      chip.setAttribute("x", String(lx(cx - chipW / 2)));
+      chip.setAttribute("y", String(ly(cy - chipH / 2)));
+      chip.setAttribute("width", String(chipW));
+      chip.setAttribute("height", String(chipH));
+      chip.setAttribute("rx", String(chipH / 2));
+      chip.setAttribute("fill", "rgba(6,8,12,.78)");
+      chip.setAttribute("stroke", color);
+      chip.setAttribute("stroke-width", strong ? "1.2" : "0.8");
+      chip.setAttribute("stroke-opacity", "0.7");
+      g.appendChild(chip);
+
+      const chipText = document.createElementNS(ns, "text");
+      chipText.setAttribute("x", String(lx(cx)));
+      chipText.setAttribute("y", String(ly(cy)));
+      chipText.setAttribute("fill", color);
+      chipText.setAttribute("font-size", String(fontSize));
+      chipText.setAttribute("font-weight", "700");
+      chipText.setAttribute("font-family", "ui-monospace, Menlo, monospace");
+      chipText.setAttribute("text-anchor", "middle");
+      chipText.setAttribute("dominant-baseline", "central");
+      chipText.textContent = score;
+      g.appendChild(chipText);
+
+      svg.appendChild(g);
     });
 
     root.appendChild(svg);
@@ -1323,11 +1377,11 @@ window.__eyeReportUrl = "";
       if (!event.touches) return;
       const now = performance.now();
 
-      // Two fingers, double tap: cycle TOP -> LEGIT -> SOFT.
+      // Two fingers, double tap: re-roll the recommendation.
       if (event.touches.length === 2) {
         if (now - lastTwoTap < 700) {
           lastTwoTap = 0;
-          cycleMode();
+          reroll();
         } else {
           lastTwoTap = now;
         }
@@ -1358,7 +1412,7 @@ window.__eyeReportUrl = "";
         toggleHud();
       } else if (key === "m") {
         event.preventDefault();
-        cycleMode();
+        reroll();
       } else if (key === "f") {
         event.preventDefault();
         toggleMirror();
