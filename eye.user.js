@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      1.7.1
+// @version      1.8.0
 // @description  Reads the board, runs Stockfish, draws the three best moves
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -30,6 +30,39 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
   const DEPTH = 12;
   const MOVETIME = 1500;
   const COLORS = ["#22dc78", "#ffd23c", "#ff8228"];
+
+  // Legit mode: the engine still knows the truth, but the arrow you follow is
+  // picked from a weighted pool around the best move, so the game does not
+  // read as a stockfish transcript. top = raw best, soft = tight pool,
+  // legit = wide pool with an occasional deliberate dip.
+  const MODES = ["top", "legit", "soft"];
+  const MODE_LABEL = { top: "TOP", legit: "LEGIT", soft: "SOFT" };
+
+  const LEGIT = {
+    mode: readMode(),
+    fen: null,
+    pick: null,
+    count: 0,
+  };
+
+  function readMode() {
+    try {
+      const saved = localStorage.getItem("__eye_mode");
+      if (MODES.indexOf(saved) >= 0) return saved;
+    } catch (_) {
+      /* private mode, no storage */
+    }
+    return "legit";
+  }
+
+  function writeMode() {
+    try {
+      localStorage.setItem("__eye_mode", LEGIT.mode);
+    } catch (_) {
+      /* private mode, no storage */
+    }
+  }
+
   const FILES = "abcdefgh";
   const FEN_SHAPE = /^[rnbqkpRNBQKP1-8]+(\/[rnbqkpRNBQKP1-8]+){7} [wb] /;
 
@@ -39,7 +72,10 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     turn: "w",
     flipped: false,
     orientation: null,
+    flipOverride: null,
     moves: [],
+    pick: null,
+    best: null,
     status: "boot",
     source: null,
     board: null,
@@ -162,11 +198,12 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     }
     badgeEl.style.display = "block";
     const lines = [
-      `eye ${EYE.status}`,
+      `eye ${EYE.status} · ${MODE_LABEL[LEGIT.mode]}`,
       EYE.source ? `src ${EYE.source}` : "",
       EYE.fen ? EYE.fen.split(" ").slice(0, 5).join(" ") : "",
-      EYE.fen ? `turn=${EYE.fen.split(" ")[1]} flip=${EYE.flipped} orient=${EYE.orientation || "?"}` : "",
+      EYE.fen ? `turn=${EYE.fen.split(" ")[1]} flip=${EYE.flipped}${EYE.flipOverride === null ? "" : " (manual)"} orient=${EYE.orientation || "?"}` : "",
       EYE.moves.length ? EYE.moves.map((m) => m.uci).join(" ") : "",
+      EYE.pick && EYE.best && EYE.pick !== EYE.best ? `pick ${EYE.pick} · best ${EYE.best}` : "",
       EYE.lastLog ? `> ${EYE.lastLog}` : "",
     ].filter(Boolean);
     badgeEl.textContent = lines.join("\n");
@@ -467,17 +504,20 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
   function boardFlipped(el) {
     let fiber = fiberOf(el);
     let depth = 0;
+    let flag = null;
+    // `orientation` is the board's own prop and wins over any stray boolean
+    // picked up from a child component on the way up.
     while (fiber && depth++ < 90) {
       const props = fiber.memoizedProps || fiber.pendingProps;
       if (props && typeof props === "object") {
-        if (typeof props.flipped === "boolean") return props.flipped;
         const o = String(props.orientation || "").toLowerCase();
         if (o === "blackdown" || o === "black" || o === "b") return true;
         if (o === "whitedown" || o === "white" || o === "w") return false;
+        if (flag === null && typeof props.flipped === "boolean") flag = props.flipped;
       }
       fiber = fiber.return;
     }
-    return null;
+    return flag;
   }
 
   // Walk up the React tree from the board element. The nearest component that
@@ -703,6 +743,57 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
 
   // ---------------------------------------------------------------- engine
 
+  // Centipawns, mates pinned far outside any real evaluation so the pool
+  // filter cannot mix them up with ordinary moves.
+  function cpOf(move) {
+    if (!move) return null;
+    if (move.kind === "mate") return move.mate > 0 ? 100000 - move.mate : -100000 - move.mate;
+    return Math.round((move.score ?? 0) * 100);
+  }
+
+  // One pick per position, not per analysis: the suggestion must not jitter
+  // while killywilliy is still thinking about it.
+  function chooseMove(ordered, fen) {
+    const best = ordered[0];
+    if (!best) return null;
+    if (LEGIT.mode === "top") return best;
+    if (LEGIT.fen === fen && LEGIT.pick) {
+      const kept = ordered.find((m) => m.uci === LEGIT.pick);
+      if (kept) return kept;
+    }
+
+    const bestCp = cpOf(best);
+    const allowance = LEGIT.mode === "soft" ? 40 : 90;
+    const pool = ordered.filter((m) => bestCp - cpOf(m) <= allowance);
+    if (pool.length < 2) {
+      LEGIT.fen = fen;
+      LEGIT.pick = best.uci;
+      return best;
+    }
+
+    LEGIT.count += 1;
+    const dip = LEGIT.mode === "legit" && LEGIT.count % 9 === 0;
+    const widened = dip ? ordered.filter((m) => bestCp - cpOf(m) <= allowance * 2) : pool;
+    const candidates = widened.length ? widened : pool;
+    const temperature = LEGIT.mode === "soft" ? 14 : dip ? 70 : 38;
+
+    const weights = candidates.map((m) => Math.exp(-Math.max(0, bestCp - cpOf(m)) / temperature));
+    const total = weights.reduce((a, b) => a + b, 0);
+    let roll = Math.random() * total;
+    let picked = candidates[candidates.length - 1];
+    for (let i = 0; i < candidates.length; i++) {
+      roll -= weights[i];
+      if (roll <= 0) {
+        picked = candidates[i];
+        break;
+      }
+    }
+
+    LEGIT.fen = fen;
+    LEGIT.pick = picked.uci;
+    return picked;
+  }
+
   const Engine = {
     worker: null,
     lines: [],
@@ -794,7 +885,11 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
 
       if (!ordered.length) return;
 
-      EYE.moves = ordered.slice(0, 3);
+      const picked = chooseMove(ordered, EYE.fen || ordered[0].uci);
+      const rest = ordered.filter((m) => m !== picked);
+      EYE.moves = [picked].concat(rest).slice(0, 3);
+      EYE.best = ordered[0].uci;
+      EYE.pick = picked ? picked.uci : null;
       EYE.status = "ready";
       drawArrows();
       log("moves", EYE.moves.map((m) => `${m.uci} ${m.score ?? "M" + m.mate}`).join(" | "));
@@ -821,6 +916,59 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
   // ---------------------------------------------------------------- arrows
 
   let layer = null;
+  let toastEl = null;
+  let toastTimer = 0;
+
+  function toast(text) {
+    if (!document.body) return;
+    if (!toastEl) {
+      toastEl = document.createElement("div");
+      toastEl.id = "__eye_toast";
+      toastEl.style.cssText = [
+        "position:fixed",
+        "left:50%",
+        "top:14px",
+        "transform:translateX(-50%)",
+        "padding:6px 14px",
+        "border-radius:999px",
+        "font:600 13px/1.4 ui-monospace,Menlo,monospace",
+        "color:#0b0d10",
+        "background:#22dc78",
+        "box-shadow:0 6px 18px rgba(0,0,0,.35)",
+        "z-index:2147483647",
+        "pointer-events:none",
+        "transition:opacity .18s ease",
+      ].join(";");
+      document.body.appendChild(toastEl);
+    }
+    toastEl.textContent = text;
+    toastEl.style.opacity = "1";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastEl.style.opacity = "0";
+    }, 1100);
+  }
+
+  function cycleMode() {
+    const next = MODES[(MODES.indexOf(LEGIT.mode) + 1) % MODES.length];
+    LEGIT.mode = next;
+    LEGIT.fen = null;
+    LEGIT.pick = null;
+    writeMode();
+    log("mode", next);
+    toast(`mode ${MODE_LABEL[next]}`);
+    if (EYE.fen) Engine.analyse(EYE.fen, true);
+  }
+
+  function ensureStyle() {
+    if (document.getElementById("__eye_style")) return;
+    const style = document.createElement("style");
+    style.id = "__eye_style";
+    style.textContent =
+      "@keyframes __eyeIn{from{opacity:0;transform:translateY(2px)}to{opacity:1;transform:none}}" +
+      "#__eye_layer svg{animation:__eyeIn .18s ease-out}";
+    (document.head || document.documentElement).appendChild(style);
+  }
 
   function ensureLayer() {
     if (layer && layer.isConnected) return layer;
@@ -855,8 +1003,8 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
   function drawArrows() {
     const board = EYE.board;
     if (EYE.hidden) {
-      const layer = document.getElementById("__eye_layer");
-      if (layer) layer.replaceChildren();
+      const el = document.getElementById("__eye_layer");
+      if (el) el.replaceChildren();
       return;
     }
     if (!board || !EYE.moves.length) return;
@@ -864,6 +1012,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     const rect = board.getBoundingClientRect();
     if (rect.width < 40 || rect.height < 40) return;
 
+    ensureStyle();
     const root = ensureLayer();
     root.replaceChildren();
 
@@ -880,6 +1029,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
       const to = squareCenter(move.uci.slice(2, 4), rect, EYE.flipped);
       const cell = from.cell;
       const color = COLORS[index] || COLORS[COLORS.length - 1];
+      const strong = index === 0;
 
       const dx = to.x - from.x;
       const dy = to.y - from.y;
@@ -888,52 +1038,105 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
 
       const ux = dx / length;
       const uy = dy / length;
+      const px = -uy;
+      const py = ux;
       const tail = { x: from.x + ux * cell * 0.22, y: from.y + uy * cell * 0.22 };
-      const headLen = cell * 0.34;
-      const half = cell * 0.19;
+      const headLen = Math.min(cell * (strong ? 0.36 : 0.30), length * 0.42);
+      const half = Math.min(cell * (strong ? 0.21 : 0.16), length * 0.28);
       const tip = { x: to.x + ux * cell * 0.06, y: to.y + uy * cell * 0.06 };
       const baseX = tip.x - ux * headLen;
       const baseY = tip.y - uy * headLen;
-      const px = -uy;
-      const py = ux;
       const shaftEnd = { x: baseX + ux * headLen * 0.15, y: baseY + uy * headLen * 0.15 };
+      const width = cell * (strong ? 0.19 : 0.13);
+      const alpha = strong ? 0.92 : 0.7;
+      const nx = (x) => String(x - rect.left);
+      const ny = (y) => String(y - rect.top);
 
-      const shaft = document.createElementNS(ns, "line");
-      shaft.setAttribute("x1", String(tail.x - rect.left));
-      shaft.setAttribute("y1", String(tail.y - rect.top));
-      shaft.setAttribute("x2", String(shaftEnd.x - rect.left));
-      shaft.setAttribute("y2", String(shaftEnd.y - rect.top));
-      shaft.setAttribute("stroke", color);
-      shaft.setAttribute("stroke-width", String(Math.max(5, cell * 0.15)));
-      shaft.setAttribute("stroke-linecap", "round");
-      shaft.setAttribute("opacity", "0.82");
-      svg.appendChild(shaft);
+      const line = (x1, y1, x2, y2, w, op) => {
+        const el = document.createElementNS(ns, "line");
+        el.setAttribute("x1", nx(x1));
+        el.setAttribute("y1", ny(y1));
+        el.setAttribute("x2", nx(x2));
+        el.setAttribute("y2", ny(y2));
+        el.setAttribute("stroke", color);
+        el.setAttribute("stroke-width", String(w));
+        el.setAttribute("stroke-linecap", "round");
+        el.setAttribute("opacity", String(op));
+        svg.appendChild(el);
+        return el;
+      };
+
+      // Soft halo under the move we actually recommend: cheap, no filters.
+      if (strong) line(tail.x, tail.y, shaftEnd.x, shaftEnd.y, width * 1.9, 0.16);
+      line(tail.x, tail.y, shaftEnd.x, shaftEnd.y, width, alpha);
 
       const head = document.createElementNS(ns, "polygon");
-      const points = [
-        [tip.x, tip.y],
-        [baseX + px * half, baseY + py * half],
-        [baseX - px * half, baseY - py * half],
-      ]
-        .map(([x, y]) => `${(x - rect.left).toFixed(1)},${(y - rect.top).toFixed(1)}`)
-        .join(" ");
-      head.setAttribute("points", points);
+      head.setAttribute(
+        "points",
+        [
+          [tip.x, tip.y],
+          [baseX + px * half, baseY + py * half],
+          [baseX - px * half, baseY - py * half],
+        ]
+          .map(([x, y]) => `${(x - rect.left).toFixed(1)},${(y - rect.top).toFixed(1)}`)
+          .join(" ")
+      );
       head.setAttribute("fill", color);
-      head.setAttribute("opacity", "0.82");
+      head.setAttribute("opacity", String(alpha));
       svg.appendChild(head);
 
+      // Ring on the landing square, recommended move only.
+      if (strong) {
+        const ring = document.createElementNS(ns, "circle");
+        ring.setAttribute("cx", nx(to.x));
+        ring.setAttribute("cy", ny(to.y));
+        ring.setAttribute("r", String(cell * 0.34));
+        ring.setAttribute("fill", "none");
+        ring.setAttribute("stroke", color);
+        ring.setAttribute("stroke-width", String(Math.max(2, cell * 0.045)));
+        ring.setAttribute("opacity", "0.55");
+        svg.appendChild(ring);
+      }
+
+      const pill = (x, y, r, text, fillText) => {
+        const dot = document.createElementNS(ns, "circle");
+        dot.setAttribute("cx", nx(x));
+        dot.setAttribute("cy", ny(y));
+        dot.setAttribute("r", String(r));
+        dot.setAttribute("fill", color);
+        dot.setAttribute("opacity", String(strong ? 0.95 : 0.7));
+        svg.appendChild(dot);
+        const t = document.createElementNS(ns, "text");
+        t.setAttribute("x", nx(x));
+        t.setAttribute("y", ny(y));
+        t.setAttribute("fill", fillText);
+        t.setAttribute("font-size", String(Math.round(r * 1.35)));
+        t.setAttribute("font-weight", "800");
+        t.setAttribute("font-family", "ui-monospace, Menlo, monospace");
+        t.setAttribute("text-anchor", "middle");
+        t.setAttribute("dominant-baseline", "central");
+        t.textContent = text;
+        svg.appendChild(t);
+      };
+
+      // Badges ride the destination, not the origin: three candidate moves
+      // often share a tail and would pile up there.
+      pill(to.x + cell * 0.28, to.y - cell * 0.28, cell * 0.135, String(index + 1), "#0b0d10");
+
+      const score = move.kind === "mate" ? `#${move.mate}` : (move.score ?? 0).toFixed(1);
       const label = document.createElementNS(ns, "text");
-      label.setAttribute("x", String(tail.x - rect.left));
-      label.setAttribute("y", String(tail.y - rect.top - cell * 0.12));
+      label.setAttribute("x", nx(to.x - cell * 0.30));
+      label.setAttribute("y", ny(to.y + cell * 0.30));
       label.setAttribute("fill", color);
-      label.setAttribute("font-size", String(Math.round(cell * 0.24)));
+      label.setAttribute("font-size", String(Math.round(cell * (strong ? 0.26 : 0.21))));
       label.setAttribute("font-weight", "700");
       label.setAttribute("font-family", "ui-monospace, Menlo, monospace");
       label.setAttribute("text-anchor", "middle");
+      label.setAttribute("dominant-baseline", "central");
       label.setAttribute("paint-order", "stroke");
-      label.setAttribute("stroke", "rgba(0,0,0,0.55)");
-      label.setAttribute("stroke-width", "2");
-      label.textContent = move.kind === "mate" ? `#${move.mate}` : (move.score ?? 0).toFixed(1);
+      label.setAttribute("stroke", "rgba(0,0,0,0.6)");
+      label.setAttribute("stroke-width", "3");
+      label.textContent = score;
       svg.appendChild(label);
     });
 
@@ -977,10 +1180,20 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
 
   function applyFlipped(value) {
     if (value === null || value === undefined) return;
-    const changed = EYE.flipped !== value;
-    EYE.flipped = value;
-    EYE.orientation = value ? "blackDown" : "whiteDown";
+    const target = EYE.flipOverride === null ? value : EYE.flipOverride;
+    const changed = EYE.flipped !== target;
+    EYE.flipped = target;
+    EYE.orientation = target ? "blackDown" : "whiteDown";
     if (changed) drawArrows();
+  }
+
+  // Safety valve: if the site ever draws the board the other way round, one
+  // gesture bends the mirror by hand and keeps it there.
+  function toggleMirror() {
+    EYE.flipOverride = !EYE.flipped;
+    applyFlipped(EYE.flipOverride);
+    log("mirror", EYE.flipped ? "blackDown" : "whiteDown");
+    toast(`mirror ${EYE.flipped ? "blackDown" : "whiteDown"}`);
   }
 
   function readPosition(board) {
@@ -1016,6 +1229,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
 
     EYE.flipped = detectFlip(board, screen);
     EYE.orientation = EYE.flipped ? "blackDown" : "whiteDown";
+    applyFlipped(EYE.flipped);
     const grid = orient(screen, EYE.flipped);
 
     if (lastGrid) {
@@ -1084,6 +1298,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
   // it back. Fingers land on the board, so this listens in the capture phase
   // and never blocks the site's own touches.
   let tapTimes = [];
+  let lastTwoTap = 0;
   let tapArmed = false;
 
   function toggleHud() {
@@ -1105,8 +1320,27 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     if (typeof window.addEventListener !== "function") return;
 
     const onStart = (event) => {
-      if (!event.touches || event.touches.length !== 3) return;
+      if (!event.touches) return;
       const now = performance.now();
+
+      // Two fingers, double tap: cycle TOP -> LEGIT -> SOFT.
+      if (event.touches.length === 2) {
+        if (now - lastTwoTap < 700) {
+          lastTwoTap = 0;
+          cycleMode();
+        } else {
+          lastTwoTap = now;
+        }
+        return;
+      }
+
+      // Four fingers, one tap: flip the arrow mirror by hand.
+      if (event.touches.length === 4) {
+        toggleMirror();
+        return;
+      }
+
+      if (event.touches.length !== 3) return;
       tapTimes = tapTimes.filter((t) => now - t < 900);
       tapTimes.push(now);
       if (tapTimes.length < 3) return;
@@ -1115,11 +1349,19 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     };
 
     window.addEventListener("touchstart", onStart, { passive: true, capture: true });
-    // Desktop testing path: same gesture with the control key held.
+    // Desktop testing path: same gestures with the control key held.
     window.addEventListener("keydown", (event) => {
-      if (event.key.toLowerCase() === "h" && event.ctrlKey && event.shiftKey) {
+      if (!event.ctrlKey || !event.shiftKey) return;
+      const key = String(event.key).toLowerCase();
+      if (key === "h") {
         event.preventDefault();
         toggleHud();
+      } else if (key === "m") {
+        event.preventDefault();
+        cycleMode();
+      } else if (key === "f") {
+        event.preventDefault();
+        toggleMirror();
       }
     });
   }
@@ -1148,6 +1390,9 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     findTakeGame,
     takeFen,
     scanOnce,
+    chooseMove,
+    cpOf,
+    LEGIT,
   };
 
   if (document.readyState === "loading") {
