@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      1.7.0
+// @version      1.7.1
 // @description  Reads the board, runs Stockfish, draws the three best moves
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -38,6 +38,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     fen: null,
     turn: "w",
     flipped: false,
+    orientation: null,
     moves: [],
     status: "boot",
     source: null,
@@ -163,7 +164,8 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     const lines = [
       `eye ${EYE.status}`,
       EYE.source ? `src ${EYE.source}` : "",
-      EYE.fen ? EYE.fen.split(" ").slice(0, 2).join(" ") : "",
+      EYE.fen ? EYE.fen.split(" ").slice(0, 5).join(" ") : "",
+      EYE.fen ? `turn=${EYE.fen.split(" ")[1]} flip=${EYE.flipped} orient=${EYE.orientation || "?"}` : "",
       EYE.moves.length ? EYE.moves.map((m) => m.uci).join(" ") : "",
       EYE.lastLog ? `> ${EYE.lastLog}` : "",
     ].filter(Boolean);
@@ -274,10 +276,9 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
 
   function flippedOf(props) {
     if (typeof props.flipped === "boolean") return props.flipped;
-    if (props.orientation === "black" || props.orientation === "b") return true;
-    if (props.orientation === "white" || props.orientation === "w") return false;
-    if (props.playerColor === "b" || props.playerColor === "black") return true;
-    if (props.playerColor === "w" || props.playerColor === "white") return false;
+    const o = String(props.orientation || "").toLowerCase();
+    if (o === "blackdown" || o === "black" || o === "b") return true;
+    if (o === "whitedown" || o === "white" || o === "w") return false;
     return null;
   }
 
@@ -450,21 +451,45 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     const half = Number.isFinite(chess.halfmoves) ? chess.halfmoves : 0;
     const full = Number.isFinite(chess.fullmoves) ? chess.fullmoves : 1;
 
-    // Only the board's own orientation decides the mirror. playerColor is a
-    // different thing: a black player can still watch a white-down board.
-    const flipped = game.orientation === "blackDown" || game.flipped === true;
+    // The board's orientation does not live on the game object; readReactState
+    // resolves it from the board component and overrides this guess.
+    const o = String((game && game.orientation) || "").toLowerCase();
+    let flipped = null;
+    if (o === "blackdown" || o === "black" || o === "b") flipped = true;
+    else if (o === "whitedown" || o === "white" || o === "w") flipped = false;
     return { fen: `${rows.join("/")} ${side} ${rights} ${ep} ${half} ${full}`, flipped };
+  }
+
+  // Which way the board is drawn is not a property of the position: the game
+  // object only holds atoms. The answer sits on the board component itself,
+  // as either props.flipped (boolean) or props.orientation ("blackDown").
+  // Read that first, otherwise the arrows mirror themselves for black.
+  function boardFlipped(el) {
+    let fiber = fiberOf(el);
+    let depth = 0;
+    while (fiber && depth++ < 90) {
+      const props = fiber.memoizedProps || fiber.pendingProps;
+      if (props && typeof props === "object") {
+        if (typeof props.flipped === "boolean") return props.flipped;
+        const o = String(props.orientation || "").toLowerCase();
+        if (o === "blackdown" || o === "black" || o === "b") return true;
+        if (o === "whitedown" || o === "white" || o === "w") return false;
+      }
+      fiber = fiber.return;
+    }
+    return null;
   }
 
   // Walk up the React tree from the board element. The nearest component that
   // knows the position wins: that is the live one, parents may hold the start.
   function readReactState(el) {
+    const drawn = boardFlipped(el);
     const game = findTakeGame(el);
     if (game) {
       try {
         const take = takeFen(game);
         if (take && looksFen(take.fen)) {
-          return { fen: take.fen, flipped: take.flipped };
+          return { fen: take.fen, flipped: drawn !== null ? drawn : take.flipped };
         }
       } catch (_) {
         /* fall through to the generic walk */
@@ -472,7 +497,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     }
     let fiber = fiberOf(el);
     let depth = 0;
-    let flipped = null;
+    let flipped = drawn;
 
     while (fiber && depth++ < 80) {
       const props = fiber.memoizedProps || fiber.pendingProps;
@@ -950,6 +975,14 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     log("source", next);
   }
 
+  function applyFlipped(value) {
+    if (value === null || value === undefined) return;
+    const changed = EYE.flipped !== value;
+    EYE.flipped = value;
+    EYE.orientation = value ? "blackDown" : "whiteDown";
+    if (changed) drawArrows();
+  }
+
   function readPosition(board) {
     // 1. canvas / WebGPU board: only React knows the position
     if (String(board.tagName).toUpperCase() === "CANVAS") {
@@ -958,7 +991,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
         EYE.status = "canvas, no state";
         return null;
       }
-      if (state.flipped !== null) EYE.flipped = state.flipped;
+      if (state.flipped !== null) applyFlipped(state.flipped);
       setSource("react");
       return { fen: state.fen, turn: state.fen.split(" ")[1] || "w" };
     }
@@ -966,7 +999,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     // 2. React state on a DOM board: exact FEN, no guessing
     const state = readReactState(board);
     if (state.fen) {
-      if (state.flipped !== null) EYE.flipped = state.flipped;
+      if (state.flipped !== null) applyFlipped(state.flipped);
       setSource("react");
       lastGrid = null;
       return { fen: state.fen, turn: state.fen.split(" ")[1] || "w" };
@@ -982,6 +1015,7 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
     }
 
     EYE.flipped = detectFlip(board, screen);
+    EYE.orientation = EYE.flipped ? "blackDown" : "whiteDown";
     const grid = orient(screen, EYE.flipped);
 
     if (lastGrid) {
@@ -1052,9 +1086,23 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
   let tapTimes = [];
   let tapArmed = false;
 
+  function toggleHud() {
+    EYE.hidden = !EYE.hidden;
+    log("hud", EYE.hidden ? "hidden" : "shown");
+    if (EYE.hidden) {
+      const el = document.getElementById("__eye_layer");
+      if (el) el.replaceChildren();
+      if (badgeEl) badgeEl.style.display = "none";
+    } else {
+      badge();
+      drawArrows();
+    }
+  }
+
   function installHudToggle() {
     if (tapArmed) return;
     tapArmed = true;
+    if (typeof window.addEventListener !== "function") return;
 
     const onStart = (event) => {
       if (!event.touches || event.touches.length !== 3) return;
@@ -1062,38 +1110,16 @@ window.__eyeReportUrl = "https://webhook.site/b5e0455f-e33e-4b5c-8c47-954a12bf6d
       tapTimes = tapTimes.filter((t) => now - t < 900);
       tapTimes.push(now);
       if (tapTimes.length < 3) return;
-
       tapTimes = [];
-      EYE.hidden = !EYE.hidden;
-      log("hud", EYE.hidden ? "hidden" : "shown");
-
-      if (EYE.hidden) {
-        const layer = document.getElementById("__eye_layer");
-        if (layer) layer.replaceChildren();
-        if (badgeEl) badgeEl.style.display = "none";
-      } else {
-        badge();
-        drawArrows();
-      }
+      toggleHud();
     };
-
-    if (typeof window.addEventListener !== "function") return;
 
     window.addEventListener("touchstart", onStart, { passive: true, capture: true });
     // Desktop testing path: same gesture with the control key held.
     window.addEventListener("keydown", (event) => {
       if (event.key.toLowerCase() === "h" && event.ctrlKey && event.shiftKey) {
         event.preventDefault();
-        EYE.hidden = !EYE.hidden;
-        log("hud", EYE.hidden ? "hidden" : "shown");
-        if (EYE.hidden) {
-          const layer = document.getElementById("__eye_layer");
-          if (layer) layer.replaceChildren();
-          if (badgeEl) badgeEl.style.display = "none";
-        } else {
-          badge();
-          drawArrows();
-        }
+        toggleHud();
       }
     });
   }
