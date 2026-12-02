@@ -13,13 +13,13 @@ Stockfish 10 running inside the page, four ranked arrows over the board on taket
 3. Open this link in Safari, tap **aA** → **Userscripts** → **Install**:
 
    ```
-   https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscript@main/chess-eye.user.js
+   https://raw.githubusercontent.com/delmatio/chess-eye-userscript/refs/heads/main/chess-eye.user.js
    ```
 
 The link must end in `.user.js` and must not carry a query string — the extension only offers
-the install sheet for a plain script URL. jsDelivr is the primary host because
-`raw.githubusercontent.com` keeps stale copies of this path for minutes; the publish step
-purges the jsDelivr cache after every upload.
+the install sheet for a plain script URL. The `/refs/heads/main/` form is deliberate: the short
+`/main/` path is served from a CDN cache that can hold an old build for minutes, and that cache
+is keyed by the exact URL.
 
 If the sheet still shows an old version, the copy is cached inside the extension: delete the
 installed script first, then open the link again.
