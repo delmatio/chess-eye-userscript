@@ -27,8 +27,14 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
 - Finds the board (canvas or DOM) and reads the position from React state or from the squares.
 - Boots Stockfish in a blob worker (two-pass deep + wide search, ~0.4–1 s).
 - Supports **3 live modes** from the floating pill bar:
-  - **Победа (`win`)**: deep top moves (`#1` best, `#2` good) + clear contrast on bad/awful moves.
-  - **Легит (`legit`, default)**: human-like move selection (cycles **75% / 83% / 90%** by tapping **Легит** again) to avoid 100% engine-accuracy patterns while still spotting obvious recaptures and mates-in-1.
+  - **Выигрыш (`win`)**: deep top moves (`#1` best, `#2` good) + clear contrast on bad/awful moves.
+  - **Легит (`legit`, default)**: plays like a human, not like an engine. Tapping **Легит**
+    again cycles **75% → 83% → 90%**. The number is how often the engine move survives:
+    - `75%` — slips up to ~1.5 pawns, one move in four.
+    - `83%` — slips up to ~0.8 pawn, one move in six.
+    - `90%` — slips up to ~0.3 pawn, one move in ten.
+    The three levels always stay ordered: the same position gives the same roll, and the
+    dial only moves the target, so 75% can never come out stronger than 90%.
   - **Проигр. (`lose`)**: wide scan across legal moves to suggest graded losing options from subtle inaccuracies to a natural-looking blunder or fastest throw.
 - Smooth curved SVG arrows for knight moves and overlapping corridors, gentle gradients with a crisp dark rim, and collision-free eval pills.
 
@@ -36,7 +42,7 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
 
 | Gesture / Control | Action |
 | --- | --- |
-| Floating pill bar | Switch **Победа / Легит / Проигр.**, cycle Legit `%`, flip mirror (`↻`), hide (`✕`), or drag anywhere |
+| Floating pill bar | Switch **Выигрыш / Легит / Проигр.**, cycle Legit `%`, flip mirror (`⟲`), hide (`×`), or drag anywhere |
 | 3 fingers, triple tap | hide / show the whole HUD and arrows |
 | 4 fingers, single tap | flip the arrow mirror by hand |
 
@@ -48,3 +54,5 @@ Desktop: `Ctrl+Shift+H` HUD, `Ctrl+Shift+F` mirror, `Ctrl+Shift+M` cycle mode, `
 - Board orientation comes from the board component props (`orientation`, then `flipped`),
   with a DOM fallback. If the site ever draws it the other way round, the four-finger tap
   bends the mirror until reload.
+- Legit levels are seeded per position and per session: the same position keeps the same
+  arrow while you play it, but a page reload picks a fresh roll.
