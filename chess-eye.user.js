@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.0.4
-// @description  Reads the board, runs Stockfish, draws four ranked move arrows with evals
+// @version      2.1.0
+// @description  Reads the board, runs Stockfish, draws smooth curved move arrows with Win / Legit / Lose modes
 // @author       killywilliy
 // @match        https://taketaketake.com/*
 // @match        https://*.taketaketake.com/*
@@ -29,24 +29,103 @@ window.__eyeReportUrl = "";
 
   const DEPTH = 11;
   const MOVETIME = 1000;
-  // Which engine line each arrow takes: 1st = best, 2nd = good, 4th = bad,
-  // 6th = awful. Needs MultiPV 6; short lists fall back to the tail.
+  // Which engine line each arrow takes in classic rankMoves: 1st = best,
+  // 2nd = good, 4th = bad, 6th = awful.
   const RANK_INDEX = [0, 1, 3, 5];
-  // Rank 1 best, 2 good, 3 bad, 4 awful — colour tells you what the move is worth.
-  const COLORS = ["#35e08a", "#ffd75e", "#ff8a4c", "#ff4b5c"];
+  // Refined, eye-friendly gradients for each slot / role.
+  const COLORS = ["#34d399", "#facc15", "#fb923c", "#fb7185"];
+  const PALETTE_WIN = [
+    { from: "#2dd4bf", to: "#4ade80", glow: "#34d399", text: "#4ade80" },
+    { from: "#f59e0b", to: "#fde047", glow: "#facc15", text: "#fde047" },
+    { from: "#f97316", to: "#fdba74", glow: "#fb923c", text: "#fdba74" },
+    { from: "#f43f5e", to: "#fda4af", glow: "#fb7185", text: "#fda4af" },
+  ];
+  const PALETTE_LEGIT = {
+    picked: { from: "#38bdf8", to: "#5eead4", glow: "#22d3ee", text: "#5eead4" },
+    ref: { from: "#34d399", to: "#6ee7b7", glow: "#34d399", text: "#6ee7b7" },
+    alt: { from: "#f59e0b", to: "#fde047", glow: "#facc15", text: "#fde047" },
+    warn: { from: "#f43f5e", to: "#fda4af", glow: "#f43f5e", text: "#fda4af" },
+  };
+  const PALETTE_LOSE = {
+    mild: { from: "#f59e0b", to: "#fde047", glow: "#facc15", text: "#fde047" },
+    throw: { from: "#d946ef", to: "#f472b6", glow: "#e879f9", text: "#f472b6" },
+    heavy: { from: "#f97316", to: "#fdba74", glow: "#fb923c", text: "#fdba74" },
+    worst: { from: "#e11d48", to: "#fda4af", glow: "#f43f5e", text: "#fda4af" },
+  };
+  const MODES = ["win", "legit", "lose"];
+  const LEGIT_LEVELS = ["soft", "medium", "strong"];
+  const LEGIT_PRESETS = {
+    soft: {
+      label: "75%",
+      rankWeights: [0.22, 0.26, 0.24, 0.16, 0.08, 0.04],
+      maxLoss: 170,
+      openingMaxLoss: 85,
+      forcedKeep: 0.72,
+    },
+    medium: {
+      label: "83%",
+      rankWeights: [0.34, 0.3, 0.2, 0.11, 0.05],
+      maxLoss: 115,
+      openingMaxLoss: 55,
+      forcedKeep: 0.85,
+    },
+    strong: {
+      label: "90%",
+      rankWeights: [0.5, 0.3, 0.14, 0.06],
+      maxLoss: 70,
+      openingMaxLoss: 35,
+      forcedKeep: 0.93,
+    },
+  };
+  const CFG_KEY = "__eye_cfg_v1";
   // SF Rounded on iOS, system rounded elsewhere.
   const FONT = 'ui-rounded, "SF Pro Rounded", -apple-system, "Segoe UI", sans-serif';
 
   const FILES = "abcdefgh";
   const FEN_SHAPE = /^[rnbqkpRNBQKP1-8]+(\/[rnbqkpRNBQKP1-8]+){7} [wb] /;
 
+  function loadCfg() {
+    try {
+      const raw = window.localStorage && window.localStorage.getItem(CFG_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveCfg() {
+    try {
+      if (!window.localStorage) return;
+      window.localStorage.setItem(
+        CFG_KEY,
+        JSON.stringify({
+          mode: EYE.mode,
+          legitLevel: EYE.legitLevel,
+          hudPos: EYE.hudPos,
+        })
+      );
+    } catch (_) {
+      /* storage blocked in private/sandbox contexts */
+    }
+  }
+
+  const savedCfg = loadCfg();
+
   const EYE = (window.__eye = {
-    version: 2,
+    version: 3,
     fen: null,
     turn: "w",
     flipped: false,
     orientation: null,
     flipOverride: null,
+    mode: MODES.includes(savedCfg.mode) ? savedCfg.mode : "legit",
+    legitLevel: LEGIT_LEVELS.includes(savedCfg.legitLevel) ? savedCfg.legitLevel : "medium",
+    hudPos: savedCfg.hudPos && Number.isFinite(savedCfg.hudPos.left) && Number.isFinite(savedCfg.hudPos.top)
+      ? savedCfg.hudPos
+      : null,
+    picked: null,
     moves: [],
     best: null,
     status: "boot",
@@ -131,17 +210,18 @@ window.__eyeReportUrl = "";
 
   function badge() {
     if (!document.documentElement) return;
+    renderHud();
     if (EYE.hidden) {
       if (badgeEl) badgeEl.style.display = "none";
       return;
     }
 
-    // Once arrows are on the board the badge has done its job: fade it out and
-    // leave the game alone. Anything that breaks brings it straight back.
+    // Once arrows are on the board the debug badge has done its job: fade it out
+    // and leave the game clean. Any error brings it straight back.
     const ok = EYE.status === "ready" && EYE.moves.length > 0;
     if (ok) {
       if (!readySince) readySince = performance.now();
-      if (performance.now() - readySince > 5000) {
+      if (performance.now() - readySince > 3500) {
         if (badgeEl) badgeEl.style.display = "none";
         return;
       }
@@ -154,14 +234,15 @@ window.__eyeReportUrl = "";
       badgeEl.id = "__eye_badge";
       badgeEl.style.cssText = [
         "position:fixed",
-        "left:6px",
-        "top:6px",
+        "left:8px",
+        "bottom:8px",
         "z-index:2147483647",
         "font:600 10px/1.25 ui-monospace,Menlo,monospace",
-        "color:#22dc78",
-        "background:rgba(0,0,0,.62)",
-        "padding:2px 5px",
-        "border-radius:4px",
+        "color:#34d399",
+        "background:rgba(8,10,16,.72)",
+        "padding:3px 7px",
+        "border-radius:6px",
+        "border:1px solid rgba(255,255,255,.08)",
         "pointer-events:none",
         "max-width:72vw",
         "white-space:pre-wrap",
@@ -171,11 +252,11 @@ window.__eyeReportUrl = "";
     }
     badgeEl.style.display = "block";
     const lines = [
-      `eye ${EYE.status}`,
+      `eye ${EYE.status} [${EYE.mode}${EYE.mode === "legit" ? ":" + EYE.legitLevel : ""}]`,
       EYE.source ? `src ${EYE.source}` : "",
       EYE.fen ? EYE.fen.split(" ").slice(0, 5).join(" ") : "",
       EYE.fen ? `turn=${EYE.fen.split(" ")[1]} flip=${EYE.flipped}${EYE.flipOverride === null ? "" : " (manual)"} orient=${EYE.orientation || "?"}` : "",
-      EYE.moves.length ? EYE.moves.map((m) => m.uci).join(" ") : "",
+      EYE.moves.length ? EYE.moves.map((m) => (m.picked ? "*" : "") + m.uci).join(" ") : "",
       EYE.lastLog ? `> ${EYE.lastLog}` : "",
     ].filter(Boolean);
     badgeEl.textContent = lines.join("\n");
@@ -715,6 +796,8 @@ window.__eyeReportUrl = "";
 
   // ---------------------------------------------------------------- engine
 
+  let sessionSalt = Math.floor(Math.random() * 0xffffffff) >>> 0;
+
   // Centipawns, mates pinned far outside any real evaluation so ranking cannot
   // mix them up with ordinary moves.
   function cpOf(move) {
@@ -723,8 +806,53 @@ window.__eyeReportUrl = "";
     return Math.round((move.score ?? 0) * 100);
   }
 
-  // Engine lines arrive per depth and can land out of order, so rank by value
-  // first, then take best / good / bad / awful off that list.
+  // Deterministic [0, 1) roll per position+session so legit arrows never flicker.
+  function hash01(key) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < key.length; i++) {
+      h ^= key.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return (h >>> 0) / 4294967296;
+  }
+
+  function sortByStrength(list) {
+    return list.slice().sort((a, b) => {
+      const pa = a.pass === 2 ? 1 : 0;
+      const pb = b.pass === 2 ? 1 : 0;
+      if (pa !== pb) return pb - pa;
+      return cpOf(b) - cpOf(a);
+    });
+  }
+
+  function sortDescCp(list) {
+    return list.slice().sort((a, b) => cpOf(b) - cpOf(a));
+  }
+
+  function cloneMove(move, role, picked) {
+    return Object.assign({}, move, {
+      role: role || move.role || null,
+      picked: Boolean(picked),
+    });
+  }
+
+  function closestUnused(pool, targetCp, used, maxCp) {
+    let best = null;
+    let bestDiff = Infinity;
+    for (const m of pool) {
+      if (!m || used.has(m.uci)) continue;
+      const cp = cpOf(m);
+      if (maxCp !== undefined && cp > maxCp) continue;
+      const diff = Math.abs(cp - targetCp);
+      if (diff < bestDiff) {
+        best = m;
+        bestDiff = diff;
+      }
+    }
+    return best;
+  }
+
+  // Classic fixed-index ranking, preserved for API & test compatibility.
   function rankMoves(ordered) {
     if (!ordered.length) return [];
     const byValue = ordered.slice().sort((a, b) => cpOf(b) - cpOf(a));
@@ -739,15 +867,208 @@ window.__eyeReportUrl = "";
     return out;
   }
 
+  // Win mode: deep top-2 lines + genuine bad/awful contrast from the wide pass.
+  function selectWinMoves(ordered) {
+    if (!ordered.length) return [];
+    const byValue = sortByStrength(ordered);
+    const out = [];
+    const used = new Set();
+
+    const add = (m, role, picked) => {
+      if (!m || used.has(m.uci)) return false;
+      used.add(m.uci);
+      out.push(cloneMove(m, role, picked));
+      return true;
+    };
+
+    const best = byValue[0];
+    const good = byValue[1];
+    add(best, "best", true);
+    if (good) add(good, "good", false);
+
+    if (byValue.length <= 4) {
+      for (let i = 2; i < byValue.length; i++) {
+        add(byValue[i], i === 2 ? "bad" : "awful", false);
+      }
+      return sortDescCp(out);
+    }
+
+    const refCp = cpOf(good || best);
+    const tail = byValue.filter((m) => !used.has(m.uci) && cpOf(m) <= refCp);
+    const pool = tail.length ? tail : byValue;
+
+    const bad =
+      closestUnused(pool, refCp - 115, used, refCp) ||
+      pool[Math.min(Math.floor(pool.length * 0.55), pool.length - 1)];
+    add(bad, "bad", false);
+
+    const awfulCap = bad ? cpOf(bad) : refCp;
+    const awful =
+      closestUnused(pool, refCp - 300, used, awfulCap) ||
+      pool[pool.length - 1];
+    add(awful, "awful", false);
+
+    for (const m of pool) {
+      if (out.length >= 4) break;
+      add(m, out.length === 2 ? "bad" : "awful", false);
+    }
+    return sortDescCp(out);
+  }
+
+  // Legit mode: human-like rank + centipawn-loss profile that avoids 100%
+  // engine-top tells, while spotting obvious recaptures and mates-in-1.
+  function selectLegitMoves(ordered, fen, level) {
+    if (!ordered.length) return [];
+    const byValue = sortByStrength(ordered);
+    if (byValue.length === 1) return [cloneMove(byValue[0], "legit", true)];
+
+    const preset = LEGIT_PRESETS[level] || LEGIT_PRESETS.medium;
+    const best = byValue[0];
+    const bestCp = cpOf(best);
+    const secondGap = bestCp - cpOf(byValue[1]);
+    const safePool = byValue.filter((m) => !(m.kind === "mate" && m.mate < 0 && bestCp > -400));
+    const pool = safePool.length ? safePool : byValue;
+
+    const fenParts = String(fen || "").trim().split(/\s+/);
+    const fenKey = fenParts.slice(0, 4).join(" ");
+    const fullMove = Number(fenParts[5] || 99);
+    const isOpening = Number.isFinite(fullMove) && fullMove <= 3;
+    const roll = hash01(`${fenKey}|${level}|${sessionSalt}`);
+
+    let chosen = null;
+
+    // Humans spot mate-in-1 and glaring recaptures/free pieces almost always.
+    if (best.kind === "mate" && best.mate === 1) {
+      chosen = best;
+    } else if (secondGap >= 200 || (best.kind === "mate" && best.mate > 0 && best.mate <= 3)) {
+      chosen = roll < preset.forcedKeep || bestCp - cpOf(byValue[1]) > 350 ? best : byValue[1];
+    } else {
+      const baseCap = isOpening ? preset.openingMaxLoss : preset.maxLoss;
+      const lossCap = Math.round(baseCap * (bestCp <= -200 ? 0.7 : bestCp >= 400 ? 1.15 : 1));
+      const eligible = pool.filter((m) => bestCp - cpOf(m) <= lossCap);
+      const cand = eligible.length ? eligible : [pool[0]];
+
+      let acc = 0;
+      let rankIdx = preset.rankWeights.length - 1;
+      for (let i = 0; i < preset.rankWeights.length; i++) {
+        acc += preset.rankWeights[i];
+        if (roll < acc) {
+          rankIdx = i;
+          break;
+        }
+      }
+      chosen = cand[Math.min(rankIdx, cand.length - 1)] || cand[0];
+    }
+
+    const used = new Set();
+    const out = [];
+    const add = (m, role, picked) => {
+      if (!m || used.has(m.uci)) return false;
+      used.add(m.uci);
+      out.push(cloneMove(m, role, picked));
+      return true;
+    };
+
+    add(chosen, "legit", true);
+    if (best.uci !== chosen.uci) add(best, "ref", false);
+    else if (byValue[1]) add(byValue[1], "ref", false);
+
+    add(closestUnused(byValue, bestCp - 55, used), "alt", false);
+    add(
+      closestUnused(byValue, bestCp - 200, used) || byValue[byValue.length - 1],
+      "warn",
+      false
+    );
+
+    for (const m of byValue) {
+      if (out.length >= 4) break;
+      add(m, out.length === 2 ? "alt" : "warn", false);
+    }
+    return sortDescCp(out);
+  }
+
+  // Lose mode: graded losing options from subtle inaccuracies to fast throws,
+  // highlighting a natural-looking human blunder (~1.3-3.8 pawns drop).
+  function selectLoseMoves(ordered) {
+    if (!ordered.length) return [];
+    const byValue = ordered.slice().sort((a, b) => cpOf(b) - cpOf(a));
+    if (byValue.length <= 4) {
+      const pickIdx = Math.max(0, byValue.length - 2);
+      return byValue.map((m, i) =>
+        cloneMove(m, i === pickIdx ? "throw" : i === byValue.length - 1 ? "worst" : "mild", i === pickIdx)
+      );
+    }
+
+    const bestCp = cpOf(byValue[0]);
+    const nonBest = byValue.slice(1);
+    const used = new Set();
+    const out = [];
+    const add = (m, role, picked) => {
+      if (!m || used.has(m.uci)) return false;
+      used.add(m.uci);
+      out.push(cloneMove(m, role, picked));
+      return true;
+    };
+
+    // Natural human blunder: prefer a -1.4..-3.8 pawn blunder over instant -M1.
+    const nonInstantMate = nonBest.filter((m) => !(m.kind === "mate" && m.mate < 0 && m.mate >= -2));
+    const throwPool = nonInstantMate.length ? nonInstantMate : nonBest;
+    const natural =
+      closestUnused(throwPool, bestCp - 230, used) ||
+      throwPool[Math.min(Math.floor(throwPool.length * 0.65), throwPool.length - 1)];
+    add(natural, "throw", true);
+
+    const mild =
+      closestUnused(nonBest, bestCp - 85, used) ||
+      nonBest[Math.min(Math.floor(nonBest.length * 0.3), nonBest.length - 1)];
+    add(mild, "mild", false);
+
+    const heavy =
+      closestUnused(nonBest, bestCp - 520, used) ||
+      nonBest[Math.min(Math.floor(nonBest.length * 0.85), nonBest.length - 1)];
+    add(heavy, "heavy", false);
+
+    const worst = nonBest[nonBest.length - 1];
+    add(worst, "worst", false);
+
+    for (let i = nonBest.length - 1; i >= 0 && out.length < 4; i--) {
+      add(nonBest[i], "heavy", false);
+    }
+    return sortDescCp(out);
+  }
+
+  function selectMoves(ordered, mode, fen, legitLevel) {
+    if (!ordered || !ordered.length) return [];
+    if (mode === "lose") return selectLoseMoves(ordered);
+    if (mode === "legit") return selectLegitMoves(ordered, fen, legitLevel);
+    return selectWinMoves(ordered);
+  }
+
+  function searchPlanFor(mode) {
+    if (mode === "lose") {
+      return [{ mpv: 45, depth: 7, movetime: 750, clear: true }];
+    }
+    if (mode === "legit") {
+      return [
+        { mpv: 14, depth: 8, movetime: 420, clear: true },
+        { mpv: 6, depth: 10, movetime: 550, clear: false },
+      ];
+    }
+    return [
+      { mpv: 28, depth: 6, movetime: 360, clear: true },
+      { mpv: 4, depth: 11, movetime: 680, clear: false },
+    ];
+  }
+
   const Engine = {
     worker: null,
-    lines: [],
     depth: 0,
     multi: {},
-    best: null,
-    pending: null,
-    busy: false,
-
+    searching: false,
+    stopSent: false,
+    activeJob: null,
+    pendingJob: null,
+    lastAnalysis: { fen: null, mode: null, list: [] },
     queued: null,
 
     async boot() {
@@ -790,12 +1111,12 @@ window.__eyeReportUrl = "";
         return;
       }
       if (line.startsWith("bestmove")) {
-        this.busy = false;
-        this.emit();
+        this.onBestMove();
       }
     },
 
     onInfo(line) {
+      if (!this.activeJob || this.stopSent) return;
       const depth = Number((line.match(/\bdepth (\d+)/) || [])[1] || 0);
       if (depth < this.depth) return;
 
@@ -817,25 +1138,100 @@ window.__eyeReportUrl = "";
           kind,
           score: kind === "cp" ? raw / 100 : null,
           mate: kind === "mate" ? raw : null,
+          pass: this.activeJob.passIndex + 1,
         };
       }
     },
 
-    emit() {
+    startPass(job) {
+      const step = job.passes[job.passIndex];
+      this.activeJob = job;
+      this.depth = 0;
+      this.multi = {};
+      this.searching = true;
+      this.stopSent = false;
+      if (step.clear) this.worker.postMessage("ucinewgame");
+      this.worker.postMessage(`setoption name MultiPV value ${step.mpv}`);
+      this.worker.postMessage(`position fen ${job.fen}`);
+      this.worker.postMessage(`go depth ${step.depth} movetime ${step.movetime}`);
+    },
+
+    onBestMove() {
+      this.searching = false;
+
+      if (this.pendingJob) {
+        const next = this.pendingJob;
+        this.pendingJob = null;
+        this.stopSent = false;
+        this.startPass(next);
+        return;
+      }
+
+      const job = this.activeJob;
+      if (!job) return;
+
       const ordered = Object.keys(this.multi)
         .map(Number)
         .sort((a, b) => a - b)
         .map((k) => this.multi[k])
         .filter((m) => m && m.depth > 0);
 
-      if (!ordered.length) return;
+      for (const m of ordered) {
+        const prev = job.pool[m.uci];
+        if (!prev || m.pass > prev.pass || m.depth >= prev.depth) {
+          job.pool[m.uci] = m;
+        }
+      }
 
-      EYE.moves = rankMoves(ordered);
-      EYE.best = ordered[0].uci;
+      const legalCount = Object.keys(job.pool).length;
+      const topMate = ordered[0] && ordered[0].kind === "mate" && ordered[0].mate === 1;
+      const nextStep = job.passes[job.passIndex + 1];
+
+      if (nextStep && legalCount > nextStep.mpv && !topMate) {
+        job.passIndex++;
+        this.startPass(job);
+        return;
+      }
+
+      const list = Object.values(job.pool);
+      if (!list.length) return;
+      this.lastAnalysis = { fen: job.fen, mode: job.mode, list };
+      this.emit(list, job.fen);
+    },
+
+    emit(list, fen) {
+      const sorted = sortByStrength(list);
+      const selected = selectMoves(list, EYE.mode, fen || EYE.fen, EYE.legitLevel);
+      if (!selected.length) return;
+
+      const picked = selected.find((m) => m.picked) || selected[0];
+      EYE.moves = selected;
+      EYE.best = sorted[0] ? sorted[0].uci : selected[0].uci;
+      EYE.picked = picked ? picked.uci : null;
       EYE.status = "ready";
       drawArrows();
-      log("moves", EYE.moves.map((m) => `${m.uci} ${m.score ?? "M" + m.mate}`).join(" | "));
+      renderHud();
+      log("moves", `[${EYE.mode}]`, selected.map((m) => `${m.picked ? "*" : ""}${m.uci} ${m.score ?? "M" + m.mate}`).join(" | "));
       report("moves");
+    },
+
+    reselect() {
+      if (!EYE.fen) return;
+      const cached = this.lastAnalysis;
+      if (cached.fen === EYE.fen && cached.list.length) {
+        const needsFresh =
+          (EYE.mode === "lose" && cached.mode !== "lose" && cached.list.length < 30) ||
+          (EYE.mode === "win" && cached.mode !== "win");
+        if (needsFresh) {
+          EYE.status = "analysing";
+          renderHud();
+          this.analyse(EYE.fen, true);
+          return;
+        }
+        this.emit(cached.list, EYE.fen);
+        return;
+      }
+      this.analyse(EYE.fen, true);
     },
 
     analyse(fen, force) {
@@ -843,15 +1239,28 @@ window.__eyeReportUrl = "";
         this.queued = fen;
         return;
       }
-      if (!force && this.pending === fen && (this.busy || EYE.moves.length)) return;
-      this.pending = fen;
-      this.depth = 0;
-      this.multi = {};
-      this.busy = true;
-      this.worker.postMessage("stop");
-      this.worker.postMessage("ucinewgame");
-      this.worker.postMessage(`position fen ${fen}`);
-      this.worker.postMessage(`go depth ${DEPTH} movetime ${MOVETIME}`);
+      const sameActive = this.activeJob && this.activeJob.fen === fen && this.activeJob.mode === EYE.mode;
+      const samePending = this.pendingJob && this.pendingJob.fen === fen && this.pendingJob.mode === EYE.mode;
+      if (!force && (samePending || (sameActive && (this.searching || EYE.moves.length)))) return;
+
+      const job = {
+        fen,
+        mode: EYE.mode,
+        passes: searchPlanFor(EYE.mode),
+        passIndex: 0,
+        pool: {},
+      };
+
+      if (this.searching) {
+        this.pendingJob = job;
+        if (!this.stopSent) {
+          this.stopSent = true;
+          this.worker.postMessage("stop");
+        }
+        return;
+      }
+
+      this.startPass(job);
     },
   };
 
@@ -862,21 +1271,22 @@ window.__eyeReportUrl = "";
   let toastTimer = 0;
 
   function toast(text) {
-    if (!document.body) return;
+    if (!document.body || typeof document.body.appendChild !== "function") return;
     if (!toastEl) {
       toastEl = document.createElement("div");
       toastEl.id = "__eye_toast";
       toastEl.style.cssText = [
         "position:fixed",
         "left:50%",
-        "top:14px",
+        "top:52px",
         "transform:translateX(-50%)",
-        "padding:6px 14px",
+        "padding:5px 13px",
         "border-radius:999px",
-        "font:600 13px/1.4 ui-monospace,Menlo,monospace",
-        "color:#0b0d10",
-        "background:#22dc78",
-        "box-shadow:0 6px 18px rgba(0,0,0,.35)",
+        "font:600 12px/1.35 " + FONT,
+        "color:#e2e8f0",
+        "background:rgba(12,15,24,.9)",
+        "border:1px solid rgba(255,255,255,.14)",
+        "box-shadow:0 8px 22px rgba(0,0,0,.45)",
         "z-index:2147483647",
         "pointer-events:none",
         "transition:opacity .18s ease",
@@ -902,7 +1312,7 @@ window.__eyeReportUrl = "";
       "width:100%",
       "height:100%",
       "pointer-events:none",
-      "z-index:2147483647",
+      "z-index:2147483646",
     ].join(";");
     document.documentElement.appendChild(layer);
     return layer;
@@ -921,16 +1331,260 @@ window.__eyeReportUrl = "";
     };
   }
 
+  // Board-local square center in [0..rect.width, 0..rect.height]. Keeping all
+  // SVG geometry in board-local coordinates prevents viewport/board mixups.
+  function localSquareCenter(square, rect, flipped) {
+    const file = FILES.indexOf(square[0]);
+    const rank = Number(square[1]) - 1;
+    const cell = rect.width / 8;
+    const col = flipped ? 7 - file : file;
+    const row = flipped ? rank : 7 - rank;
+    return {
+      x: col * cell + cell / 2,
+      y: row * cell + cell / 2,
+      cell,
+      file,
+      rank,
+    };
+  }
+
   function ensureStyle() {
     if (document.getElementById("__eye_style")) return;
     const style = document.createElement("style");
     style.id = "__eye_style";
     style.textContent = [
       "@keyframes __eyeDraw{to{stroke-dashoffset:0}}",
-      "@keyframes __eyeFade{from{opacity:0;transform:scale(.88)}to{opacity:1;transform:scale(1)}}",
+      "@keyframes __eyeFade{from{opacity:0;transform:scale(.9)}to{opacity:1;transform:scale(1)}}",
+      "@keyframes __eyePulse{0%,100%{opacity:.55;transform:scale(1)}50%{opacity:.95;transform:scale(1.06)}}",
       "#__eye_layer svg *{transform-box:fill-box;transform-origin:center}",
     ].join("");
     (document.head || document.documentElement).appendChild(style);
+  }
+
+  function paletteFor(move, index) {
+    const mode = move && move.role ? EYE.mode : "win";
+    if (mode === "legit") {
+      if (move.picked) return PALETTE_LEGIT.picked;
+      return PALETTE_LEGIT[move.role] || PALETTE_LEGIT.alt;
+    }
+    if (mode === "lose") {
+      if (move.picked) return PALETTE_LOSE.throw;
+      return PALETTE_LOSE[move.role] || PALETTE_LOSE.heavy;
+    }
+    return PALETTE_WIN[index] || PALETTE_WIN[PALETTE_WIN.length - 1];
+  }
+
+  function quadPoint(a, b, c, t) {
+    const u = 1 - t;
+    return {
+      x: u * u * a.x + 2 * u * t * b.x + t * t * c.x,
+      y: u * u * a.y + 2 * u * t * b.y + t * t * c.y,
+    };
+  }
+
+  function planArrow(move, index, rect, flipped, prevPlans) {
+    if (!/^[a-h][1-8][a-h][1-8]/.test(move.uci)) return null;
+
+    const from = localSquareCenter(move.uci.slice(0, 2), rect, flipped);
+    const to = localSquareCenter(move.uci.slice(2, 4), rect, flipped);
+    const cell = from.cell;
+
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const length = Math.hypot(dx, dy);
+    if (length < 1) return null;
+
+    const ux = dx / length;
+    const uy = dy / length;
+    const px = -uy;
+    const py = ux;
+
+    const df = Math.abs(to.file - from.file);
+    const dr = Math.abs(to.rank - from.rank);
+    const isKnight = (df === 1 && dr === 2) || (df === 2 && dr === 1);
+
+    let ctrl = null;
+    if (isKnight) {
+      // Smooth L-curve along the longer leg so knight jumps stay readable.
+      const elbow = Math.abs(dx) >= Math.abs(dy) ? { x: to.x, y: from.y } : { x: from.x, y: to.y };
+      const midX = (from.x + to.x) / 2;
+      const midY = (from.y + to.y) / 2;
+      ctrl = {
+        x: elbow.x * 0.7 + midX * 0.3,
+        y: elbow.y * 0.7 + midY * 0.3,
+      };
+    } else {
+      // Bend slightly if a previous straight arrow overlaps the same corridor.
+      let clashes = 0;
+      for (const prev of prevPlans) {
+        if (prev.isKnight) continue;
+        const dot = Math.abs(ux * prev.ux + uy * prev.uy);
+        if (dot < 0.96) continue;
+        const perpDist = Math.abs((prev.from.x - from.x) * px + (prev.from.y - from.y) * py);
+        if (perpDist > cell * 0.24) continue;
+        const b0 = (prev.from.x - from.x) * ux + (prev.from.y - from.y) * uy;
+        const b1 = (prev.to.x - from.x) * ux + (prev.to.y - from.y) * uy;
+        const overlap = Math.min(length, Math.max(b0, b1)) - Math.max(0, Math.min(b0, b1));
+        if (overlap > cell * 0.35) clashes++;
+      }
+      if (clashes > 0) {
+        const side = clashes % 2 === 1 ? 1 : -1;
+        const bow = cell * 0.36 * side;
+        ctrl = { x: (from.x + to.x) / 2 + px * bow, y: (from.y + to.y) / 2 + py * bow };
+      }
+    }
+
+    let startUx = ux;
+    let startUy = uy;
+    let endUx = ux;
+    let endUy = uy;
+    if (ctrl) {
+      const sDx = ctrl.x - from.x;
+      const sDy = ctrl.y - from.y;
+      const sLen = Math.hypot(sDx, sDy) || 1;
+      startUx = sDx / sLen;
+      startUy = sDy / sLen;
+
+      const eDx = to.x - ctrl.x;
+      const eDy = to.y - ctrl.y;
+      const eLen = Math.hypot(eDx, eDy) || 1;
+      endUx = eDx / eLen;
+      endUy = eDy / eLen;
+    }
+
+    const tail = { x: from.x + startUx * cell * 0.24, y: from.y + startUy * cell * 0.24 };
+    const tip = { x: to.x + endUx * cell * 0.04, y: to.y + endUy * cell * 0.04 };
+    const headLen = Math.min(cell * 0.30, length * 0.38);
+    const half = Math.min(cell * 0.165, length * 0.24);
+    const endPx = -endUy;
+    const endPy = endUx;
+    const baseX = tip.x - endUx * headLen;
+    const baseY = tip.y - endUy * headLen;
+    const notchX = baseX + endUx * headLen * 0.22;
+    const notchY = baseY + endUy * headLen * 0.22;
+    const shaftEnd = { x: notchX + endUx * 1.4, y: notchY + endUy * 1.4 };
+
+    const samples = [];
+    const steps = 8;
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      samples.push(
+        ctrl
+          ? quadPoint(tail, ctrl, shaftEnd, t)
+          : { x: tail.x + (shaftEnd.x - tail.x) * t, y: tail.y + (shaftEnd.y - tail.y) * t }
+      );
+    }
+
+    let shaftLen = 0;
+    for (let i = 1; i < samples.length; i++) {
+      shaftLen += Math.hypot(samples[i].x - samples[i - 1].x, samples[i].y - samples[i - 1].y);
+    }
+    samples.push(tip);
+
+    const mid = samples[4];
+    const tDx = shaftEnd.x - tail.x;
+    const tDy = shaftEnd.y - tail.y;
+    const tLen = Math.hypot(tDx, tDy) || 1;
+    const midPx = -tDy / tLen;
+    const midPy = tDx / tLen;
+
+    const width = cell * 0.118;
+    const shaftD = ctrl
+      ? `M ${tail.x.toFixed(1)} ${tail.y.toFixed(1)} Q ${ctrl.x.toFixed(1)} ${ctrl.y.toFixed(1)} ${shaftEnd.x.toFixed(1)} ${shaftEnd.y.toFixed(1)}`
+      : `M ${tail.x.toFixed(1)} ${tail.y.toFixed(1)} L ${shaftEnd.x.toFixed(1)} ${shaftEnd.y.toFixed(1)}`;
+
+    const wingL = [baseX + endPx * half, baseY + endPy * half];
+    const wingR = [baseX - endPx * half, baseY - endPy * half];
+    const ctrlL = [notchX + endPx * width * 0.45, notchY + endPy * width * 0.45];
+    const ctrlR = [notchX - endPx * width * 0.45, notchY - endPy * width * 0.45];
+    const headD = [
+      `M ${tip.x.toFixed(1)} ${tip.y.toFixed(1)}`,
+      `L ${wingL[0].toFixed(1)} ${wingL[1].toFixed(1)}`,
+      `Q ${ctrlL[0].toFixed(1)} ${ctrlL[1].toFixed(1)} ${notchX.toFixed(1)} ${notchY.toFixed(1)}`,
+      `Q ${ctrlR[0].toFixed(1)} ${ctrlR[1].toFixed(1)} ${wingR[0].toFixed(1)} ${wingR[1].toFixed(1)}`,
+      "Z",
+    ].join(" ");
+
+    return {
+      move,
+      index,
+      from,
+      to,
+      cell,
+      ux,
+      uy,
+      isKnight,
+      tail,
+      tip,
+      shaftD,
+      headD,
+      shaftLen,
+      width,
+      mid,
+      midPx,
+      midPy,
+      straightMid: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 },
+      samples,
+    };
+  }
+
+  function placeChip(plan, plans, placed, rect, chipW, chipH) {
+    const cell = plan.cell;
+    const minX = chipW / 2 + 2;
+    const maxX = rect.width - chipW / 2 - 2;
+    const minY = chipH / 2 + 2;
+    const maxY = rect.height - chipH / 2 - 2;
+    const clampX = (x) => Math.min(maxX, Math.max(minX, x));
+    const clampY = (y) => Math.min(maxY, Math.max(minY, y));
+
+    const candidates = [];
+    const anchorIndices = [4, 5, 3, 6, 2];
+    const offsets = [0.54, -0.54, 0.76, -0.76, 0.96, -0.96];
+    for (const si of anchorIndices) {
+      const anchor = plan.samples[si] || plan.mid;
+      for (const mult of offsets) {
+        candidates.push([clampX(anchor.x + plan.midPx * cell * mult), clampY(anchor.y + plan.midPy * cell * mult)]);
+      }
+    }
+    candidates.push([clampX(plan.mid.x), clampY(plan.mid.y)]);
+
+    // Also add vertical nudges around the first primary spot as escape hatches.
+    const primaryX = clampX(plan.mid.x + plan.midPx * cell * 0.56);
+    const primaryY = clampY(plan.mid.y + plan.midPy * cell * 0.56);
+    for (let k = 1; k <= 3; k++) {
+      candidates.push([primaryX, clampY(primaryY + k * (chipH + 5))]);
+      candidates.push([primaryX, clampY(primaryY - k * (chipH + 5))]);
+    }
+
+    let bestPos = { x: primaryX, y: primaryY };
+    let bestScore = Infinity;
+
+    for (const [cx, cy] of candidates) {
+      const chipClash = placed.some(
+        (r) => Math.abs(r.x - cx) < (r.w + chipW) / 2 + 4 && Math.abs(r.y - cy) < (r.h + chipH) / 2 + 4
+      );
+      let arrowPenalty = 0;
+      const pad = cell * 0.17;
+      for (const other of plans) {
+        let hits = 0;
+        for (const pt of other.samples) {
+          if (Math.abs(pt.x - cx) < chipW / 2 + pad && Math.abs(pt.y - cy) < chipH / 2 + pad) {
+            hits++;
+          }
+        }
+        if (hits) arrowPenalty += hits * (other.index === plan.index ? 180 : 560);
+      }
+
+      const distMid = Math.hypot(cx - plan.straightMid.x, cy - plan.straightMid.y);
+      const rangePenalty = distMid > cell * 1.28 ? 5000 + (distMid - cell * 1.28) * 40 : 0;
+      const total = (chipClash ? 50000 : 0) + arrowPenalty + rangePenalty + distMid * 0.9;
+
+      if (total < bestScore) {
+        bestScore = total;
+        bestPos = { x: cx, y: cy };
+      }
+    }
+    return bestPos;
   }
 
   function drawArrows() {
@@ -954,159 +1608,160 @@ window.__eyeReportUrl = "";
     svg.setAttribute("width", String(Math.round(rect.width)));
     svg.setAttribute("height", String(Math.round(rect.height)));
     svg.style.cssText = `position:absolute;left:${Math.round(rect.left)}px;top:${Math.round(rect.top)}px;overflow:visible`;
-    const nx = (x) => x - rect.left;
-    const ny = (y) => y - rect.top;
 
-    // Chips already on the board, so the next one can step aside instead of
-    // landing on top of it.
+    const defs = document.createElementNS(ns, "defs");
+    svg.appendChild(defs);
+
+    const plans = [];
+    EYE.moves.forEach((move, index) => {
+      const plan = planArrow(move, index, rect, EYE.flipped, plans);
+      if (plan) plans.push(plan);
+    });
+
     const placed = [];
 
-    EYE.moves.forEach((move, index) => {
-      if (!/^[a-h][1-8][a-h][1-8]/.test(move.uci)) return;
+    for (const plan of plans) {
+      const { move, index, cell } = plan;
+      const pal = paletteFor(move, index);
+      const isMuted = (EYE.mode === "legit" || EYE.mode === "lose") && move.role && !move.picked;
+      const isPrimary = move.picked || (!move.role && index === 0);
+      const alpha = isPrimary ? 0.94 : isMuted && EYE.mode === "legit" ? 0.52 : 0.8;
+      const glowOpacity = isPrimary ? 0.25 : isMuted && EYE.mode === "legit" ? 0.08 : 0.14;
+      const delay = index * 65;
+      const blur = (cell * 0.055).toFixed(1);
 
-      const from = squareCenter(move.uci.slice(0, 2), rect, EYE.flipped);
-      const to = squareCenter(move.uci.slice(2, 4), rect, EYE.flipped);
-      const cell = from.cell;
-      const color = COLORS[index] || COLORS[COLORS.length - 1];
+      const gradId = `__eye_g_${index}`;
+      const grad = document.createElementNS(ns, "linearGradient");
+      grad.setAttribute("id", gradId);
+      grad.setAttribute("gradientUnits", "userSpaceOnUse");
+      grad.setAttribute("x1", plan.tail.x.toFixed(1));
+      grad.setAttribute("y1", plan.tail.y.toFixed(1));
+      grad.setAttribute("x2", plan.tip.x.toFixed(1));
+      grad.setAttribute("y2", plan.tip.y.toFixed(1));
 
-      const dx = to.x - from.x;
-      const dy = to.y - from.y;
-      const length = Math.hypot(dx, dy);
-      if (length < 1) return;
-
-      const ux = dx / length;
-      const uy = dy / length;
-      const px = -uy;
-      const py = ux;
-
-      // One geometry for all four: same shaft, same head, same weight.
-      const tail = { x: from.x + ux * cell * 0.24, y: from.y + uy * cell * 0.24 };
-      const headLen = Math.min(cell * 0.32, length * 0.42);
-      const half = Math.min(cell * 0.185, length * 0.26);
-      const tip = { x: to.x + ux * cell * 0.08, y: to.y + uy * cell * 0.08 };
-      const baseX = tip.x - ux * headLen;
-      const baseY = tip.y - uy * headLen;
-      const shaftEnd = { x: baseX + ux * headLen * 0.18, y: baseY + uy * headLen * 0.18 };
-      const shaftLen = Math.hypot(shaftEnd.x - tail.x, shaftEnd.y - tail.y);
-      const width = cell * 0.155;
-      const alpha = 0.92;
-      const delay = index * 70;
-      const blur = (cell * 0.085).toFixed(1);
+      const s1 = document.createElementNS(ns, "stop");
+      s1.setAttribute("offset", "0%");
+      s1.setAttribute("stop-color", pal.from);
+      s1.setAttribute("stop-opacity", "0.9");
+      const s2 = document.createElementNS(ns, "stop");
+      s2.setAttribute("offset", "100%");
+      s2.setAttribute("stop-color", pal.to);
+      s2.setAttribute("stop-opacity", "1");
+      grad.appendChild(s1);
+      grad.appendChild(s2);
+      defs.appendChild(grad);
 
       const g = document.createElementNS(ns, "g");
 
-      // Neon halo: a fat blurred copy of the shaft, then the head.
-      const glow = document.createElementNS(ns, "line");
-      glow.setAttribute("x1", String(nx(tail.x)));
-      glow.setAttribute("y1", String(ny(tail.y)));
-      glow.setAttribute("x2", String(nx(shaftEnd.x)));
-      glow.setAttribute("y2", String(ny(shaftEnd.y)));
-      glow.setAttribute("stroke", color);
-      glow.setAttribute("stroke-width", String(width * 2.4));
+      // Soft ambient halo behind the arrow.
+      const glow = document.createElementNS(ns, "path");
+      glow.setAttribute("d", plan.shaftD);
+      glow.setAttribute("fill", "none");
+      glow.setAttribute("stroke", pal.glow);
+      glow.setAttribute("stroke-width", (plan.width * 1.9).toFixed(1));
       glow.setAttribute("stroke-linecap", "round");
-      glow.setAttribute("stroke-opacity", "0.42");
-      glow.style.cssText = `filter:blur(${blur}px);animation:__eyeFade 320ms ease-out ${delay}ms both`;
+      glow.setAttribute("stroke-opacity", String(glowOpacity));
+      glow.style.cssText = `filter:blur(${blur}px);animation:__eyeFade 300ms ease-out ${delay}ms both`;
       g.appendChild(glow);
 
-      const headGlow = document.createElementNS(ns, "polygon");
-      headGlow.setAttribute(
-        "points",
-        [
-          [tip.x + ux * headLen * 0.14, tip.y + uy * headLen * 0.14],
-          [baseX + px * half * 1.25, baseY + py * half * 1.25],
-          [baseX - px * half * 1.25, baseY - py * half * 1.25],
-        ]
-          .map(([x, y]) => `${nx(x).toFixed(1)},${ny(y).toFixed(1)}`)
-          .join(" ")
-      );
-      headGlow.setAttribute("fill", color);
-      headGlow.setAttribute("fill-opacity", "0.42");
-      headGlow.style.cssText = `filter:blur(${blur}px);animation:__eyeFade 320ms ease-out ${delay}ms both`;
-      g.appendChild(headGlow);
+      // Unified outer casing: group-level opacity eliminates any double-alpha seam.
+      const casingGroup = document.createElementNS(ns, "g");
+      casingGroup.setAttribute("opacity", String((alpha * 0.34).toFixed(2)));
 
-      // Shaft draws itself from tail to head.
-      const shaft = document.createElementNS(ns, "line");
-      shaft.setAttribute("x1", String(nx(tail.x)));
-      shaft.setAttribute("y1", String(ny(tail.y)));
-      shaft.setAttribute("x2", String(nx(shaftEnd.x)));
-      shaft.setAttribute("y2", String(ny(shaftEnd.y)));
-      shaft.setAttribute("stroke", color);
-      shaft.setAttribute("stroke-width", String(width));
-      shaft.setAttribute("stroke-linecap", "round");
-      shaft.setAttribute("stroke-opacity", String(alpha));
-      shaft.style.cssText = [
-        `stroke-dasharray:${shaftLen.toFixed(1)}`,
-        `stroke-dashoffset:${shaftLen.toFixed(1)}`,
-        `animation:__eyeDraw 380ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
+      const casing = document.createElementNS(ns, "path");
+      casing.setAttribute("d", plan.shaftD);
+      casing.setAttribute("fill", "none");
+      casing.setAttribute("stroke", "#05070e");
+      casing.setAttribute("stroke-width", (plan.width + 3.2).toFixed(1));
+      casing.setAttribute("stroke-linecap", "round");
+      casing.style.cssText = [
+        `stroke-dasharray:${plan.shaftLen.toFixed(1)}`,
+        `stroke-dashoffset:${plan.shaftLen.toFixed(1)}`,
+        `animation:__eyeDraw 340ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
       ].join(";");
-      g.appendChild(shaft);
+      casingGroup.appendChild(casing);
 
-      const head = document.createElementNS(ns, "polygon");
-      head.setAttribute(
-        "points",
-        [
-          [tip.x, tip.y],
-          [baseX + px * half, baseY + py * half],
-          [baseX - px * half, baseY - py * half],
-        ]
-          .map(([x, y]) => `${nx(x).toFixed(1)},${ny(y).toFixed(1)}`)
-          .join(" ")
-      );
-      head.setAttribute("fill", color);
-      head.setAttribute("fill-opacity", String(alpha));
-      head.style.cssText = `animation:__eyeFade 260ms ease-out ${delay + 170}ms both`;
-      g.appendChild(head);
+      const headCasing = document.createElementNS(ns, "path");
+      headCasing.setAttribute("d", plan.headD);
+      headCasing.setAttribute("fill", "#05070e");
+      headCasing.setAttribute("stroke", "#05070e");
+      headCasing.setAttribute("stroke-width", "3.2");
+      headCasing.setAttribute("stroke-linejoin", "round");
+      headCasing.style.cssText = `animation:__eyeFade 240ms ease-out ${delay + 150}ms both`;
+      casingGroup.appendChild(headCasing);
+      g.appendChild(casingGroup);
 
-      // Eval chip pinned to the middle of the arrow and pushed off the line, so
-      // it rides with its own arrow instead of floating at the edge of the
-      // board. Dark plate underneath, coloured number on top.
+      // Unified arrow body: opaque shaft + head inside one opacity group -> zero neck seam.
+      const bodyGroup = document.createElementNS(ns, "g");
+      bodyGroup.setAttribute("opacity", String(alpha));
+
+      const shaft = document.createElementNS(ns, "path");
+      shaft.setAttribute("d", plan.shaftD);
+      shaft.setAttribute("fill", "none");
+      shaft.setAttribute("stroke", `url(#${gradId})`);
+      shaft.setAttribute("stroke-width", plan.width.toFixed(1));
+      shaft.setAttribute("stroke-linecap", "round");
+      shaft.style.cssText = [
+        `stroke-dasharray:${plan.shaftLen.toFixed(1)}`,
+        `stroke-dashoffset:${plan.shaftLen.toFixed(1)}`,
+        `animation:__eyeDraw 340ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
+      ].join(";");
+      bodyGroup.appendChild(shaft);
+
+      const head = document.createElementNS(ns, "path");
+      head.setAttribute("d", plan.headD);
+      head.setAttribute("fill", pal.to);
+      head.style.cssText = `animation:__eyeFade 240ms ease-out ${delay + 150}ms both`;
+      bodyGroup.appendChild(head);
+      g.appendChild(bodyGroup);
+
+      // Delicate target ring on the recommended move so it catches the eye fast.
+      if (move.picked) {
+        const ring = document.createElementNS(ns, "circle");
+        ring.setAttribute("cx", plan.to.x.toFixed(1));
+        ring.setAttribute("cy", plan.to.y.toFixed(1));
+        ring.setAttribute("r", (cell * 0.23).toFixed(1));
+        ring.setAttribute("fill", pal.to);
+        ring.setAttribute("fill-opacity", "0.08");
+        ring.setAttribute("stroke", pal.to);
+        ring.setAttribute("stroke-width", "1.5");
+        ring.setAttribute("stroke-opacity", "0.68");
+        ring.style.cssText = `animation:__eyeFade 260ms ease-out ${delay + 160}ms both`;
+        g.appendChild(ring);
+      }
+
+      // Eval chip: dark frosted pill, placed without covering other chips or arrows.
       const raw = typeof move.score === "number" ? move.score : 0;
       const shown = Math.abs(raw) < 0.05 ? 0 : raw;
       const value = move.kind === "mate" ? `#${move.mate}` : `${shown > 0 ? "+" : ""}${shown.toFixed(1)}`;
-      const fontSize = Math.round(cell * 0.215);
-      const chipH = Math.round(fontSize * 1.7);
-      const chipW = Math.round(value.length * fontSize * 0.6) + Math.round(fontSize * 0.9);
+      const fontSize = Math.round(cell * 0.205);
+      const chipH = Math.round(fontSize * 1.62);
+      const chipW = Math.round(value.length * fontSize * 0.6) + Math.round(fontSize * 0.88);
       const rx = chipH / 2;
 
-      // Board-local midpoint of the shaft, then sideways off the line.
-      let cx = (from.x + to.x) / 2 - rect.left + px * cell * 0.66;
-      let cy = (from.y + to.y) / 2 - rect.top + py * cell * 0.66;
-      const minX = chipW / 2 + 2;
-      const maxX = rect.width - chipW / 2 - 2;
-      const minY = chipH / 2 + 2;
-      const maxY = rect.height - chipH / 2 - 2;
-      cx = Math.min(maxX, Math.max(minX, cx));
-      cy = Math.min(maxY, Math.max(minY, cy));
+      const pos = placeChip(plan, plans, placed, rect, chipW, chipH);
+      placed.push({ x: pos.x, y: pos.y, w: chipW, h: chipH });
 
-      for (let attempt = 0; attempt < 4; attempt++) {
-        const clash = placed.some(
-          (r) => Math.abs(r.x - cx) < (r.w + chipW) / 2 + 3 && Math.abs(r.y - cy) < (r.h + chipH) / 2 + 3
-        );
-        if (!clash) break;
-        cy = Math.min(maxY, Math.max(minY, cy + (attempt % 2 === 0 ? 1 : -1) * (chipH + 5)));
-      }
-      placed.push({ x: cx, y: cy, w: chipW, h: chipH });
-
-      const chipIn = `animation:__eyeFade 260ms ease-out ${delay + 170}ms both`;
+      const chipIn = `animation:__eyeFade 240ms ease-out ${delay + 150}ms both`;
 
       const plate = document.createElementNS(ns, "rect");
-      plate.setAttribute("x", String((cx - chipW / 2).toFixed(1)));
-      plate.setAttribute("y", String((cy - chipH / 2).toFixed(1)));
+      plate.setAttribute("x", String((pos.x - chipW / 2).toFixed(1)));
+      plate.setAttribute("y", String((pos.y - chipH / 2).toFixed(1)));
       plate.setAttribute("width", String(chipW));
       plate.setAttribute("height", String(chipH));
       plate.setAttribute("rx", String(rx));
-      plate.setAttribute("fill", "rgba(6,8,11,.88)");
-      plate.setAttribute("stroke", color);
-      plate.setAttribute("stroke-width", "1.5");
-      plate.setAttribute("stroke-opacity", String(alpha));
+      plate.setAttribute("fill", isPrimary ? "rgba(9,13,22,.92)" : "rgba(8,10,17,.82)");
+      plate.setAttribute("stroke", pal.to);
+      plate.setAttribute("stroke-width", isPrimary ? "1.6" : "1.1");
+      plate.setAttribute("stroke-opacity", String(isPrimary ? 0.92 : isMuted ? 0.55 : 0.78));
       plate.style.cssText = chipIn;
       g.appendChild(plate);
 
       const label = document.createElementNS(ns, "text");
-      label.setAttribute("x", String(cx.toFixed(1)));
-      label.setAttribute("y", String(cy.toFixed(1)));
-      label.setAttribute("fill", color);
-      label.setAttribute("fill-opacity", "1");
+      label.setAttribute("x", String(pos.x.toFixed(1)));
+      label.setAttribute("y", String(pos.y.toFixed(1)));
+      label.setAttribute("fill", pal.text);
+      label.setAttribute("fill-opacity", String(isPrimary ? 1 : isMuted ? 0.75 : 0.95));
       label.setAttribute("font-size", String(fontSize));
       label.setAttribute("font-weight", "700");
       label.setAttribute("font-family", FONT);
@@ -1117,7 +1772,7 @@ window.__eyeReportUrl = "";
       g.appendChild(label);
 
       svg.appendChild(g);
-    });
+    }
 
     root.appendChild(svg);
     EYE.rect = { left: rect.left, top: rect.top, width: rect.width };
@@ -1142,6 +1797,245 @@ window.__eyeReportUrl = "";
     EYE.rect = null;
   }
 
+  // ---------------------------------------------------------------- mode hud
+
+  let hudEl = null;
+  let hudButtons = {};
+  let hudDot = null;
+  let hudMirrorBtn = null;
+  let hudHideBtn = null;
+
+  function setMode(nextMode) {
+    if (!MODES.includes(nextMode)) return;
+    if (EYE.mode === nextMode) {
+      if (nextMode === "legit") cycleLegitLevel();
+      return;
+    }
+    EYE.mode = nextMode;
+    saveCfg();
+    renderHud();
+    const label =
+      nextMode === "win"
+        ? "Режим: Победа"
+        : nextMode === "legit"
+        ? `Режим: Легит (${LEGIT_PRESETS[EYE.legitLevel].label})`
+        : "Режим: Проигрыш";
+    log("mode", nextMode, EYE.legitLevel);
+    toast(label);
+    Engine.reselect();
+  }
+
+  function setLegitLevel(nextLevel) {
+    if (!LEGIT_LEVELS.includes(nextLevel)) return;
+    EYE.legitLevel = nextLevel;
+    saveCfg();
+    renderHud();
+    if (EYE.mode === "legit") {
+      toast(`Легит: ${LEGIT_PRESETS[nextLevel].label}`);
+      Engine.reselect();
+    }
+  }
+
+  function cycleLegitLevel() {
+    const idx = LEGIT_LEVELS.indexOf(EYE.legitLevel);
+    const next = LEGIT_LEVELS[(idx + 1) % LEGIT_LEVELS.length];
+    setLegitLevel(next);
+  }
+
+  function cycleMode() {
+    const idx = MODES.indexOf(EYE.mode);
+    setMode(MODES[(idx + 1) % MODES.length]);
+  }
+
+  function applyHudPosition() {
+    if (!hudEl) return;
+    if (EYE.hudPos) {
+      const vw = window.innerWidth || 390;
+      const vh = window.innerHeight || 844;
+      const left = Math.max(6, Math.min(vw - 240, EYE.hudPos.left));
+      const top = Math.max(6, Math.min(vh - 42, EYE.hudPos.top));
+      hudEl.style.left = `${Math.round(left)}px`;
+      hudEl.style.top = `${Math.round(top)}px`;
+      hudEl.style.transform = "none";
+    } else {
+      hudEl.style.left = "50%";
+      hudEl.style.top = "8px";
+      hudEl.style.transform = "translateX(-50%)";
+    }
+  }
+
+  function ensureHud() {
+    if (hudEl && hudEl.isConnected) return hudEl;
+    const host =
+      document.body && typeof document.body.appendChild === "function"
+        ? document.body
+        : document.documentElement;
+    if (!host || typeof host.appendChild !== "function") return null;
+
+    hudEl = document.createElement("div");
+    hudEl.id = "__eye_hud";
+    hudEl.style.cssText = [
+      "position:fixed",
+      "z-index:2147483647",
+      "display:flex",
+      "align-items:center",
+      "gap:3px",
+      "padding:3px 5px",
+      "border-radius:999px",
+      "background:rgba(12,15,24,.84)",
+      "backdrop-filter:blur(12px)",
+      "-webkit-backdrop-filter:blur(12px)",
+      "border:1px solid rgba(255,255,255,.12)",
+      "box-shadow:0 8px 24px rgba(0,0,0,.42)",
+      "font:600 11px/1 " + FONT,
+      "color:#cbd5e1",
+      "user-select:none",
+      "-webkit-user-select:none",
+      "touch-action:none",
+      "pointer-events:auto",
+    ].join(";");
+    applyHudPosition();
+
+    hudDot = document.createElement("span");
+    hudDot.style.cssText = "width:7px;height:7px;border-radius:50%;margin:0 4px 0 3px;flex:none;background:#f59e0b";
+    hudEl.appendChild(hudDot);
+
+    const listen = (target, event, handler, opts) => {
+      if (target && typeof target.addEventListener === "function") {
+        target.addEventListener(event, handler, opts);
+      }
+    };
+
+    const makeBtn = (text, onTap) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = text;
+      btn.style.cssText = [
+        "border:1px solid transparent",
+        "background:transparent",
+        "color:#94a3b8",
+        "font:600 11px/1 " + FONT,
+        "padding:6px 8px",
+        "border-radius:999px",
+        "cursor:pointer",
+        "white-space:nowrap",
+        "transition:background .15s,color .15s,border-color .15s",
+      ].join(";");
+      listen(btn, "click", (e) => {
+        if (e && e.stopPropagation) e.stopPropagation();
+        if (hudEl.__dragMoved) return;
+        onTap();
+      });
+      return btn;
+    };
+
+    hudButtons = {
+      win: makeBtn("Победа", () => setMode("win")),
+      legit: makeBtn("Легит", () => setMode("legit")),
+      lose: makeBtn("Проигр.", () => setMode("lose")),
+    };
+    hudEl.appendChild(hudButtons.win);
+    hudEl.appendChild(hudButtons.legit);
+    hudEl.appendChild(hudButtons.lose);
+
+    hudMirrorBtn = makeBtn("↻", () => toggleMirror());
+    hudMirrorBtn.title = "Перевернуть доску (Ctrl+Shift+F)";
+    hudMirrorBtn.style.padding = "6px 7px";
+    hudEl.appendChild(hudMirrorBtn);
+
+    hudHideBtn = makeBtn("✕", () => toggleHud());
+    hudHideBtn.title = "Скрыть HUD (3 пальца ×3 / Ctrl+Shift+H)";
+    hudHideBtn.style.padding = "6px 7px";
+    hudEl.appendChild(hudHideBtn);
+
+    // Dragging support for phone and desktop; allow >=3-finger touch gestures through.
+    let drag = null;
+    listen(
+      hudEl,
+      "touchstart",
+      (e) => {
+        if (e && e.touches && e.touches.length >= 3) return;
+        if (e && e.stopPropagation) e.stopPropagation();
+      },
+      { passive: true }
+    );
+
+    listen(hudEl, "pointerdown", (e) => {
+      if (e.button && e.button !== 0) return;
+      if (e.stopPropagation) e.stopPropagation();
+      hudEl.__dragMoved = false;
+      const rect = hudEl.getBoundingClientRect ? hudEl.getBoundingClientRect() : { left: 10, top: 8 };
+      drag = { sx: e.clientX, sy: e.clientY, bx: rect.left, by: rect.top };
+    });
+
+    listen(
+      window,
+      "pointermove",
+      (e) => {
+        if (!drag) return;
+        const dx = e.clientX - drag.sx;
+        const dy = e.clientY - drag.sy;
+        if (!hudEl.__dragMoved && Math.hypot(dx, dy) < 6) return;
+        hudEl.__dragMoved = true;
+        EYE.hudPos = { left: drag.bx + dx, top: drag.by + dy };
+        applyHudPosition();
+      },
+      { passive: true }
+    );
+
+    listen(window, "pointerup", () => {
+      if (!drag) return;
+      if (hudEl.__dragMoved) saveCfg();
+      drag = null;
+      setTimeout(() => {
+        if (hudEl) hudEl.__dragMoved = false;
+      }, 40);
+    });
+
+    host.appendChild(hudEl);
+    return hudEl;
+  }
+
+  function renderHud() {
+    if (EYE.hidden) {
+      if (hudEl) hudEl.style.display = "none";
+      return;
+    }
+    const el = ensureHud();
+    if (!el) return;
+    el.style.display = "flex";
+
+    const accent = {
+      win: { bg: "rgba(52,211,153,.20)", fg: "#4ade80", bd: "rgba(52,211,153,.45)" },
+      legit: { bg: "rgba(34,211,238,.20)", fg: "#5eead4", bd: "rgba(56,189,248,.45)" },
+      lose: { bg: "rgba(244,63,94,.20)", fg: "#f472b6", bd: "rgba(244,114,182,.45)" },
+    };
+
+    if (hudButtons.legit) {
+      hudButtons.legit.textContent =
+        EYE.mode === "legit" ? `Легит ${LEGIT_PRESETS[EYE.legitLevel].label}` : "Легит";
+    }
+
+    for (const key of MODES) {
+      const btn = hudButtons[key];
+      if (!btn) continue;
+      const active = EYE.mode === key;
+      const c = accent[key];
+      btn.style.background = active ? c.bg : "transparent";
+      btn.style.color = active ? c.fg : "#94a3b8";
+      btn.style.borderColor = active ? c.bd : "transparent";
+    }
+
+    if (hudDot) {
+      hudDot.style.background =
+        EYE.status === "ready"
+          ? accent[EYE.mode].fg
+          : EYE.status === "analysing"
+          ? "#fbbf24"
+          : "#ef4444";
+    }
+  }
+
   // ---------------------------------------------------------------- loop
 
   let lastFen = "";
@@ -1150,6 +2044,7 @@ window.__eyeReportUrl = "";
   let pendingFen = "";
   let pendingSince = 0;
   let badgeAt = 0;
+  let sawNonStart = false;
 
   function setSource(next) {
     if (EYE.source === next) return;
@@ -1172,7 +2067,7 @@ window.__eyeReportUrl = "";
     EYE.flipOverride = !EYE.flipped;
     applyFlipped(EYE.flipOverride);
     log("mirror", EYE.flipped ? "blackDown" : "whiteDown");
-    toast(`mirror ${EYE.flipped ? "blackDown" : "whiteDown"}`);
+    toast(`Зеркало: ${EYE.flipped ? "чёрные снизу" : "белые снизу"}`);
   }
 
   function readPosition(board) {
@@ -1267,8 +2162,20 @@ window.__eyeReportUrl = "";
         return;
       }
       if (performance.now() - pendingSince < 120) return;
+
+      // Rotate legit salt when a fresh game starts.
+      if (state.fen.startsWith("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w ")) {
+        if (sawNonStart) {
+          sessionSalt = (Math.imul(sessionSalt, 1664525) + 1013904223) >>> 0;
+          sawNonStart = false;
+        }
+      } else {
+        sawNonStart = true;
+      }
+
       lastFen = state.fen;
       EYE.status = "analysing";
+      renderHud();
       Engine.analyse(state.fen);
     }
   }
@@ -1286,6 +2193,7 @@ window.__eyeReportUrl = "";
       const el = document.getElementById("__eye_layer");
       if (el) el.replaceChildren();
       if (badgeEl) badgeEl.style.display = "none";
+      if (hudEl) hudEl.style.display = "none";
     } else {
       badge();
       drawArrows();
@@ -1326,6 +2234,18 @@ window.__eyeReportUrl = "";
       } else if (key === "f") {
         event.preventDefault();
         toggleMirror();
+      } else if (key === "m") {
+        event.preventDefault();
+        cycleMode();
+      } else if (key === "1") {
+        event.preventDefault();
+        setMode("win");
+      } else if (key === "2") {
+        event.preventDefault();
+        setMode("legit");
+      } else if (key === "3") {
+        event.preventDefault();
+        setMode("lose");
       }
     });
   }
@@ -1355,8 +2275,14 @@ window.__eyeReportUrl = "";
     takeFen,
     scanOnce,
     rankMoves,
+    selectMoves,
     cpOf,
     drawArrows,
+    setMode,
+    setLegitLevel,
+    cycleMode,
+    toggleHud,
+    toggleMirror,
   };
 
   if (document.readyState === "loading") {
