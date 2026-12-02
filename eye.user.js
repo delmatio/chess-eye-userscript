@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.0.3
+// @version      2.0.4
 // @description  Reads the board, runs Stockfish, draws four ranked move arrows with evals
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -27,13 +27,15 @@ window.__eyeReportUrl = "";
 (() => {
   if (window.__eye) return;
 
-  const DEPTH = 12;
-  const MOVETIME = 1500;
-  // Which engine line each arrow takes: 1st = best, 2nd = good, 6th = bad,
-  // 8th = awful. Needs MultiPV 8; short lists fall back to the tail.
-  const RANK_INDEX = [0, 1, 5, 7];
+  const DEPTH = 11;
+  const MOVETIME = 1000;
+  // Which engine line each arrow takes: 1st = best, 2nd = good, 4th = bad,
+  // 6th = awful. Needs MultiPV 6; short lists fall back to the tail.
+  const RANK_INDEX = [0, 1, 3, 5];
   // Rank 1 best, 2 good, 3 bad, 4 awful — colour tells you what the move is worth.
   const COLORS = ["#35e08a", "#ffd75e", "#ff8a4c", "#ff4b5c"];
+  // SF Rounded on iOS, system rounded elsewhere.
+  const FONT = 'ui-rounded, "SF Pro Rounded", -apple-system, "Segoe UI", sans-serif';
 
   const FILES = "abcdefgh";
   const FEN_SHAPE = /^[rnbqkpRNBQKP1-8]+(\/[rnbqkpRNBQKP1-8]+){7} [wb] /;
@@ -767,7 +769,7 @@ window.__eyeReportUrl = "";
       this.worker = new Worker(url);
       this.worker.onmessage = (event) => this.onLine(String(event.data));
       this.worker.postMessage("uci");
-      this.worker.postMessage("setoption name MultiPV value 8");
+      this.worker.postMessage("setoption name MultiPV value 6");
       this.worker.postMessage("setoption name Hash value 16");
       log("engine started", source.length);
       if (this.queued) {
@@ -780,7 +782,7 @@ window.__eyeReportUrl = "";
     onLine(line) {
       if (line === "__eye_ready") {
         this.worker.postMessage("uci");
-        this.worker.postMessage("setoption name MultiPV value 8");
+        this.worker.postMessage("setoption name MultiPV value 6");
         return;
       }
       if (line.startsWith("info") && line.includes(" pv ")) {
@@ -919,6 +921,18 @@ window.__eyeReportUrl = "";
     };
   }
 
+  function ensureStyle() {
+    if (document.getElementById("__eye_style")) return;
+    const style = document.createElement("style");
+    style.id = "__eye_style";
+    style.textContent = [
+      "@keyframes __eyeDraw{to{stroke-dashoffset:0}}",
+      "@keyframes __eyeFade{from{opacity:0;transform:scale(.88)}to{opacity:1;transform:scale(1)}}",
+      "#__eye_layer svg *{transform-box:fill-box;transform-origin:center}",
+    ].join("");
+    (document.head || document.documentElement).appendChild(style);
+  }
+
   function drawArrows() {
     const board = EYE.board;
     if (EYE.hidden) {
@@ -931,6 +945,7 @@ window.__eyeReportUrl = "";
     const rect = board.getBoundingClientRect();
     if (rect.width < 40 || rect.height < 40) return;
 
+    ensureStyle();
     const root = ensureLayer();
     root.replaceChildren();
 
@@ -953,7 +968,6 @@ window.__eyeReportUrl = "";
       const to = squareCenter(move.uci.slice(2, 4), rect, EYE.flipped);
       const cell = from.cell;
       const color = COLORS[index] || COLORS[COLORS.length - 1];
-      const strong = index === 0;
 
       const dx = to.x - from.x;
       const dy = to.y - from.y;
@@ -965,16 +979,52 @@ window.__eyeReportUrl = "";
       const px = -uy;
       const py = ux;
 
-      const tail = { x: from.x + ux * cell * 0.22, y: from.y + uy * cell * 0.22 };
-      const headLen = Math.min(cell * (strong ? 0.36 : 0.30), length * 0.42);
-      const half = Math.min(cell * (strong ? 0.21 : 0.16), length * 0.28);
-      const tip = { x: to.x + ux * cell * 0.06, y: to.y + uy * cell * 0.06 };
+      // One geometry for all four: same shaft, same head, same weight.
+      const tail = { x: from.x + ux * cell * 0.24, y: from.y + uy * cell * 0.24 };
+      const headLen = Math.min(cell * 0.32, length * 0.42);
+      const half = Math.min(cell * 0.185, length * 0.26);
+      const tip = { x: to.x + ux * cell * 0.08, y: to.y + uy * cell * 0.08 };
       const baseX = tip.x - ux * headLen;
       const baseY = tip.y - uy * headLen;
-      const shaftEnd = { x: baseX + ux * headLen * 0.15, y: baseY + uy * headLen * 0.15 };
-      const width = cell * (strong ? 0.19 : 0.13);
-      const alpha = strong ? 0.92 : 0.7;
+      const shaftEnd = { x: baseX + ux * headLen * 0.18, y: baseY + uy * headLen * 0.18 };
+      const shaftLen = Math.hypot(shaftEnd.x - tail.x, shaftEnd.y - tail.y);
+      const width = cell * 0.155;
+      const alpha = 0.92;
+      const delay = index * 70;
+      const blur = (cell * 0.085).toFixed(1);
 
+      const g = document.createElementNS(ns, "g");
+
+      // Neon halo: a fat blurred copy of the shaft, then the head.
+      const glow = document.createElementNS(ns, "line");
+      glow.setAttribute("x1", String(nx(tail.x)));
+      glow.setAttribute("y1", String(ny(tail.y)));
+      glow.setAttribute("x2", String(nx(shaftEnd.x)));
+      glow.setAttribute("y2", String(ny(shaftEnd.y)));
+      glow.setAttribute("stroke", color);
+      glow.setAttribute("stroke-width", String(width * 2.4));
+      glow.setAttribute("stroke-linecap", "round");
+      glow.setAttribute("stroke-opacity", "0.42");
+      glow.style.cssText = `filter:blur(${blur}px);animation:__eyeFade 320ms ease-out ${delay}ms both`;
+      g.appendChild(glow);
+
+      const headGlow = document.createElementNS(ns, "polygon");
+      headGlow.setAttribute(
+        "points",
+        [
+          [tip.x + ux * headLen * 0.14, tip.y + uy * headLen * 0.14],
+          [baseX + px * half * 1.25, baseY + py * half * 1.25],
+          [baseX - px * half * 1.25, baseY - py * half * 1.25],
+        ]
+          .map(([x, y]) => `${nx(x).toFixed(1)},${ny(y).toFixed(1)}`)
+          .join(" ")
+      );
+      headGlow.setAttribute("fill", color);
+      headGlow.setAttribute("fill-opacity", "0.42");
+      headGlow.style.cssText = `filter:blur(${blur}px);animation:__eyeFade 320ms ease-out ${delay}ms both`;
+      g.appendChild(headGlow);
+
+      // Shaft draws itself from tail to head.
       const shaft = document.createElementNS(ns, "line");
       shaft.setAttribute("x1", String(nx(tail.x)));
       shaft.setAttribute("y1", String(ny(tail.y)));
@@ -983,8 +1033,13 @@ window.__eyeReportUrl = "";
       shaft.setAttribute("stroke", color);
       shaft.setAttribute("stroke-width", String(width));
       shaft.setAttribute("stroke-linecap", "round");
-      shaft.setAttribute("opacity", String(alpha));
-      svg.appendChild(shaft);
+      shaft.setAttribute("stroke-opacity", String(alpha));
+      shaft.style.cssText = [
+        `stroke-dasharray:${shaftLen.toFixed(1)}`,
+        `stroke-dashoffset:${shaftLen.toFixed(1)}`,
+        `animation:__eyeDraw 380ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
+      ].join(";");
+      g.appendChild(shaft);
 
       const head = document.createElementNS(ns, "polygon");
       head.setAttribute(
@@ -998,8 +1053,9 @@ window.__eyeReportUrl = "";
           .join(" ")
       );
       head.setAttribute("fill", color);
-      head.setAttribute("opacity", String(alpha));
-      svg.appendChild(head);
+      head.setAttribute("fill-opacity", String(alpha));
+      head.style.cssText = `animation:__eyeFade 260ms ease-out ${delay + 170}ms both`;
+      g.appendChild(head);
 
       // Eval chip pinned to the middle of the arrow and pushed off the line, so
       // it rides with its own arrow instead of floating at the edge of the
@@ -1007,9 +1063,9 @@ window.__eyeReportUrl = "";
       const raw = typeof move.score === "number" ? move.score : 0;
       const shown = Math.abs(raw) < 0.05 ? 0 : raw;
       const value = move.kind === "mate" ? `#${move.mate}` : `${shown > 0 ? "+" : ""}${shown.toFixed(1)}`;
-      const fontSize = Math.round(cell * (strong ? 0.25 : 0.22));
+      const fontSize = Math.round(cell * 0.215);
       const chipH = Math.round(fontSize * 1.7);
-      const chipW = Math.round(value.length * fontSize * 0.66) + Math.round(fontSize);
+      const chipW = Math.round(value.length * fontSize * 0.6) + Math.round(fontSize * 0.9);
       const rx = chipH / 2;
 
       // Board-local midpoint of the shaft, then sideways off the line.
@@ -1031,6 +1087,8 @@ window.__eyeReportUrl = "";
       }
       placed.push({ x: cx, y: cy, w: chipW, h: chipH });
 
+      const chipIn = `animation:__eyeFade 260ms ease-out ${delay + 170}ms both`;
+
       const plate = document.createElementNS(ns, "rect");
       plate.setAttribute("x", String((cx - chipW / 2).toFixed(1)));
       plate.setAttribute("y", String((cy - chipH / 2).toFixed(1)));
@@ -1041,21 +1099,24 @@ window.__eyeReportUrl = "";
       plate.setAttribute("stroke", color);
       plate.setAttribute("stroke-width", "1.5");
       plate.setAttribute("stroke-opacity", String(alpha));
-      plate.setAttribute("opacity", String(alpha));
-      svg.appendChild(plate);
+      plate.style.cssText = chipIn;
+      g.appendChild(plate);
 
       const label = document.createElementNS(ns, "text");
       label.setAttribute("x", String(cx.toFixed(1)));
       label.setAttribute("y", String(cy.toFixed(1)));
       label.setAttribute("fill", color);
+      label.setAttribute("fill-opacity", "1");
       label.setAttribute("font-size", String(fontSize));
       label.setAttribute("font-weight", "700");
-      label.setAttribute("font-family", "ui-monospace, Menlo, monospace");
+      label.setAttribute("font-family", FONT);
       label.setAttribute("text-anchor", "middle");
       label.setAttribute("dominant-baseline", "central");
-      label.setAttribute("opacity", String(alpha));
       label.textContent = value;
-      svg.appendChild(label);
+      label.style.cssText = chipIn;
+      g.appendChild(label);
+
+      svg.appendChild(g);
     });
 
     root.appendChild(svg);
