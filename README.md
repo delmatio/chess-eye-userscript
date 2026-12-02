@@ -10,10 +10,16 @@ Stockfish 10 running inside the page, four ranked arrows over the board on taket
 
 1. App Store → **Userscripts** (free, by quoid) → install, open once.
 2. Settings → **Safari** → **Extensions** → **Userscripts** → turn on, allow on `taketaketake.com`.
-3. Open the raw `chess-eye.user.js` link in Safari, tap **aA** → **Userscripts** → **Install**.
+3. Open this link in Safari, tap **aA** → **Userscripts** → **Install**:
+
+   ```
+   https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscript@main/chess-eye.user.js
+   ```
 
 The link must end in `.user.js` and must not carry a query string — the extension only offers
-the install sheet for a plain script URL.
+the install sheet for a plain script URL. jsDelivr is the primary host because
+`raw.githubusercontent.com` keeps stale copies of this path for minutes; the publish step
+purges the jsDelivr cache after every upload.
 
 If the sheet still shows an old version, the copy is cached inside the extension: delete the
 installed script first, then open the link again.
