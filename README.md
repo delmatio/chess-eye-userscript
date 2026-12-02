@@ -28,6 +28,9 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
 | 3 | bad (6th) | orange |
 | 4 | awful (8th) | red |
 
+Every arrow carries its eval at the landing square (`+0.9`, `-0.5`, `#3` for mate), offset
+sideways from the arrowhead so the two never fight for the same pixels.
+
 ## Gestures
 
 | Gesture | Action |
