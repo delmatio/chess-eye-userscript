@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.0.0
+// @version      2.0.1
 // @description  Reads the board, runs Stockfish, draws four ranked move arrows
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -996,6 +996,34 @@ window.__eyeReportUrl = "";
       head.setAttribute("fill", color);
       head.setAttribute("opacity", String(alpha));
       svg.appendChild(head);
+
+      // Eval in centipawns, pinned to the landing square and nudged sideways so
+      // it never sits under the arrowhead. Dark outline keeps it legible on
+      // both the light and the dark squares.
+      const raw = typeof move.score === "number" ? move.score : 0;
+      const shown = Math.abs(raw) < 0.05 ? 0 : raw;
+      const value = move.kind === "mate" ? `#${move.mate}` : `${shown > 0 ? "+" : ""}${shown.toFixed(1)}`;
+      const fontSize = Math.round(cell * (strong ? 0.26 : 0.22));
+      const off = cell * 0.46;
+      const labelX = Math.max(cell * 0.3, Math.min(rect.width - cell * 0.3, to.x + px * off));
+      const labelY = Math.max(cell * 0.3, Math.min(rect.height - cell * 0.3, to.y + py * off));
+
+      const label = document.createElementNS(ns, "text");
+      label.setAttribute("x", String(nx(labelX)));
+      label.setAttribute("y", String(ny(labelY)));
+      label.setAttribute("fill", color);
+      label.setAttribute("font-size", String(fontSize));
+      label.setAttribute("font-weight", "700");
+      label.setAttribute("font-family", "ui-monospace, Menlo, monospace");
+      label.setAttribute("text-anchor", "middle");
+      label.setAttribute("dominant-baseline", "central");
+      label.setAttribute("paint-order", "stroke");
+      label.setAttribute("stroke", "rgba(0,0,0,.72)");
+      label.setAttribute("stroke-width", String(Math.max(2, cell * 0.075)));
+      label.setAttribute("stroke-linejoin", "round");
+      label.setAttribute("opacity", String(alpha));
+      label.textContent = value;
+      svg.appendChild(label);
     });
 
     root.appendChild(svg);
