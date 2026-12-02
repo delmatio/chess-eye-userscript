@@ -1,6 +1,6 @@
 # Chess Eye — userscript
 
-Stockfish 10 running inside the page, arrows over the board on taketaketake.com. Nothing leaves the device.
+Stockfish 10 running inside the page, four ranked arrows over the board on taketaketake.com. Nothing leaves the device.
 
 - `eye.user.js` — the userscript (board reader, arrow renderer, engine client)
 - `engine.js` — Stockfish 10 asm.js worker, loaded by URL at runtime
@@ -18,22 +18,24 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
 ## What it does
 
 - Finds the board (canvas or DOM) and reads the position from React state or from the squares.
-- Boots Stockfish in a blob worker, MultiPV 3, depth 12, 1.5 s cap.
-- Picks one move from the pool around the best (`PICK.allowance` = 90 cp), weighted by
-  centipawn loss, with a deliberate dip every 9th position. The pick is pinned to the FEN,
-  so the arrow never jitters while you think.
-- Draws the recommendation first with a landing-square wash, a halo, a rank badge and a
-  score chip; two runners-up follow in yellow and orange.
+- Boots Stockfish in a blob worker, MultiPV 8, depth 12, 1.5 s cap.
+- Ranks the engine lines by value and draws four arrows:
+
+| Arrow | Line | Colour |
+| --- | --- | --- |
+| 1 | best | green |
+| 2 | good (2nd) | yellow |
+| 3 | bad (6th) | orange |
+| 4 | awful (8th) | red |
 
 ## Gestures
 
 | Gesture | Action |
 | --- | --- |
 | 3 fingers, triple tap | hide / show the whole HUD |
-| 2 fingers, double tap | re-roll the recommendation |
 | 4 fingers, single tap | flip the arrow mirror by hand |
 
-Desktop: `Ctrl+Shift+H` HUD, `Ctrl+Shift+M` re-roll, `Ctrl+Shift+F` mirror.
+Desktop: `Ctrl+Shift+H` HUD, `Ctrl+Shift+F` mirror.
 
 ## Notes
 
