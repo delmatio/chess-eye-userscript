@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.1.0
+// @version      2.1.1
 // @description  Reads the board, runs Stockfish, draws smooth curved move arrows with Win / Legit / Lose modes
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -54,27 +54,30 @@ window.__eyeReportUrl = "";
   };
   const MODES = ["win", "legit", "lose"];
   const LEGIT_LEVELS = ["soft", "medium", "strong"];
+  // strength: how often the engine move is played when the position is sharp.
+  // slack: how far from the best move the human slip may drift, 0..1.
+  // slack = (1 - strength) / (1 - 0.75), so the three levels stay ordered.
   const LEGIT_PRESETS = {
     soft: {
       label: "75%",
-      rankWeights: [0.22, 0.26, 0.24, 0.16, 0.08, 0.04],
+      strength: 0.75,
+      slack: 1,
       maxLoss: 170,
       openingMaxLoss: 85,
-      forcedKeep: 0.72,
     },
     medium: {
       label: "83%",
-      rankWeights: [0.34, 0.3, 0.2, 0.11, 0.05],
+      strength: 0.83,
+      slack: 0.68,
       maxLoss: 115,
       openingMaxLoss: 55,
-      forcedKeep: 0.85,
     },
     strong: {
       label: "90%",
-      rankWeights: [0.5, 0.3, 0.14, 0.06],
+      strength: 0.9,
+      slack: 0.4,
       maxLoss: 70,
       openingMaxLoss: 35,
-      forcedKeep: 0.93,
     },
   };
   const CFG_KEY = "__eye_cfg_v1";
@@ -933,7 +936,9 @@ window.__eyeReportUrl = "";
     const fenKey = fenParts.slice(0, 4).join(" ");
     const fullMove = Number(fenParts[5] || 99);
     const isOpening = Number.isFinite(fullMove) && fullMove <= 3;
-    const roll = hash01(`${fenKey}|${level}|${sessionSalt}`);
+    // One roll per position, shared by every level. The dial then only shifts
+    // the target, so 75% is always looser than 83%, and 83% looser than 90%.
+    const roll = hash01(`${fenKey}|${sessionSalt}`);
 
     let chosen = null;
 
@@ -941,23 +946,26 @@ window.__eyeReportUrl = "";
     if (best.kind === "mate" && best.mate === 1) {
       chosen = best;
     } else if (secondGap >= 200 || (best.kind === "mate" && best.mate > 0 && best.mate <= 3)) {
-      chosen = roll < preset.forcedKeep || bestCp - cpOf(byValue[1]) > 350 ? best : byValue[1];
+      chosen = roll < preset.strength || secondGap > 350 ? best : byValue[1];
     } else {
       const baseCap = isOpening ? preset.openingMaxLoss : preset.maxLoss;
       const lossCap = Math.round(baseCap * (bestCp <= -200 ? 0.7 : bestCp >= 400 ? 1.15 : 1));
       const eligible = pool.filter((m) => bestCp - cpOf(m) <= lossCap);
       const cand = eligible.length ? eligible : [pool[0]];
 
-      let acc = 0;
-      let rankIdx = preset.rankWeights.length - 1;
-      for (let i = 0; i < preset.rankWeights.length; i++) {
-        acc += preset.rankWeights[i];
-        if (roll < acc) {
-          rankIdx = i;
-          break;
+      // How far this level is willing to drift, in centipawns. Same roll, so
+      // the three levels land on three different moves whenever the pool has
+      // room between them.
+      const drift = lossCap * preset.slack * (0.12 + 0.88 * roll);
+      let bestDiff = Infinity;
+      for (const m of cand) {
+        const diff = Math.abs(bestCp - cpOf(m) - drift);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          chosen = m;
         }
       }
-      chosen = cand[Math.min(rankIdx, cand.length - 1)] || cand[0];
+      chosen = chosen || cand[0];
     }
 
     const used = new Set();
