@@ -25,18 +25,22 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
 ## What it does
 
 - Finds the board (canvas or DOM) and reads the position from React state or from the squares.
-- Boots Stockfish in a blob worker, MultiPV 8, depth 12, 1.5 s cap.
+- Boots Stockfish in a blob worker, MultiPV 6, depth 11, 1 s cap.
 - Ranks the engine lines by value and draws four arrows:
 
 | Arrow | Line | Colour |
 | --- | --- | --- |
 | 1 | best | green |
 | 2 | good (2nd) | yellow |
-| 3 | bad (6th) | orange |
-| 4 | awful (8th) | red |
+| 3 | bad (4th) | orange |
+| 4 | awful (6th) | red |
 
 Every arrow carries its eval on a dark plate pinned to the middle of its own shaft
 (`+0.9`, `-0.5`, `#3` for mate), pushed off the line so it never covers the arrow.
+
+All four arrows share one geometry — same shaft width, same head, same alpha — and
+appear with a short neon bloom: the shaft draws itself tail to head, the head and the
+eval chip fade in a beat later, staggered 70 ms per arrow.
 
 ## Gestures
 
