@@ -25,31 +25,22 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
 ## What it does
 
 - Finds the board (canvas or DOM) and reads the position from React state or from the squares.
-- Boots Stockfish in a blob worker, MultiPV 6, depth 11, 1 s cap.
-- Ranks the engine lines by value and draws four arrows:
+- Boots Stockfish in a blob worker (two-pass deep + wide search, ~0.4–1 s).
+- Supports **3 live modes** from the floating pill bar:
+  - **Победа (`win`)**: deep top moves (`#1` best, `#2` good) + clear contrast on bad/awful moves.
+  - **Легит (`legit`, default)**: human-like move selection (cycles **75% / 83% / 90%** by tapping **Легит** again) to avoid 100% engine-accuracy patterns while still spotting obvious recaptures and mates-in-1.
+  - **Проигр. (`lose`)**: wide scan across legal moves to suggest graded losing options from subtle inaccuracies to a natural-looking blunder or fastest throw.
+- Smooth curved SVG arrows for knight moves and overlapping corridors, gentle gradients with a crisp dark rim, and collision-free eval pills.
 
-| Arrow | Line | Colour |
-| --- | --- | --- |
-| 1 | best | green |
-| 2 | good (2nd) | yellow |
-| 3 | bad (4th) | orange |
-| 4 | awful (6th) | red |
+## Controls & Gestures
 
-Every arrow carries its eval on a dark plate pinned to the middle of its own shaft
-(`+0.9`, `-0.5`, `#3` for mate), pushed off the line so it never covers the arrow.
-
-All four arrows share one geometry — same shaft width, same head, same alpha — and
-appear with a short neon bloom: the shaft draws itself tail to head, the head and the
-eval chip fade in a beat later, staggered 70 ms per arrow.
-
-## Gestures
-
-| Gesture | Action |
+| Gesture / Control | Action |
 | --- | --- |
-| 3 fingers, triple tap | hide / show the whole HUD |
+| Floating pill bar | Switch **Победа / Легит / Проигр.**, cycle Legit `%`, flip mirror (`↻`), hide (`✕`), or drag anywhere |
+| 3 fingers, triple tap | hide / show the whole HUD and arrows |
 | 4 fingers, single tap | flip the arrow mirror by hand |
 
-Desktop: `Ctrl+Shift+H` HUD, `Ctrl+Shift+F` mirror.
+Desktop: `Ctrl+Shift+H` HUD, `Ctrl+Shift+F` mirror, `Ctrl+Shift+M` cycle mode, `Ctrl+Shift+1/2/3` direct mode.
 
 ## Notes
 
