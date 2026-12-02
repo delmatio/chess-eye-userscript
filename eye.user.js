@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      1.9.0
-// @description  Reads the board, runs Stockfish, draws move arrows with pick/score
+// @version      2.0.0
+// @description  Reads the board, runs Stockfish, draws four ranked move arrows
 // @author       killywilliy
 // @match        https://taketaketake.com/*
 // @match        https://*.taketaketake.com/*
@@ -29,19 +29,11 @@ window.__eyeReportUrl = "";
 
   const DEPTH = 12;
   const MOVETIME = 1500;
-  const COLORS = ["#35e08a", "#ffd75e", "#ff8a4c"];
-
-  // The picker leans on the top three but does not worship the first one: a
-  // move within `allowance` centipawns can take it, and every `dipEvery`
-  // positions the pool widens for one deliberately human-looking choice.
-  const PICK = {
-    allowance: 90,
-    dipAllowance: 180,
-    dipEvery: 9,
-    temperature: 38,
-  };
-
-  const LEGIT = { fen: null, pick: null, count: 0 };
+  // Which engine line each arrow takes: 1st = best, 2nd = good, 6th = bad,
+  // 8th = awful. Needs MultiPV 8; short lists fall back to the tail.
+  const RANK_INDEX = [0, 1, 5, 7];
+  // Rank 1 best, 2 good, 3 bad, 4 awful — colour tells you what the move is worth.
+  const COLORS = ["#35e08a", "#ffd75e", "#ff8a4c", "#ff4b5c"];
 
   const FILES = "abcdefgh";
   const FEN_SHAPE = /^[rnbqkpRNBQKP1-8]+(\/[rnbqkpRNBQKP1-8]+){7} [wb] /;
@@ -54,7 +46,6 @@ window.__eyeReportUrl = "";
     orientation: null,
     flipOverride: null,
     moves: [],
-    pick: null,
     best: null,
     status: "boot",
     source: null,
@@ -183,7 +174,6 @@ window.__eyeReportUrl = "";
       EYE.fen ? EYE.fen.split(" ").slice(0, 5).join(" ") : "",
       EYE.fen ? `turn=${EYE.fen.split(" ")[1]} flip=${EYE.flipped}${EYE.flipOverride === null ? "" : " (manual)"} orient=${EYE.orientation || "?"}` : "",
       EYE.moves.length ? EYE.moves.map((m) => m.uci).join(" ") : "",
-      EYE.pick && EYE.best && EYE.pick !== EYE.best ? `pick ${EYE.pick} · best ${EYE.best}` : "",
       EYE.lastLog ? `> ${EYE.lastLog}` : "",
     ].filter(Boolean);
     badgeEl.textContent = lines.join("\n");
@@ -723,53 +713,28 @@ window.__eyeReportUrl = "";
 
   // ---------------------------------------------------------------- engine
 
-  // Centipawns, mates pinned far outside any real evaluation so the pool
-  // filter cannot mix them up with ordinary moves.
+  // Centipawns, mates pinned far outside any real evaluation so ranking cannot
+  // mix them up with ordinary moves.
   function cpOf(move) {
-    if (!move) return null;
+    if (!move) return -Infinity;
     if (move.kind === "mate") return move.mate > 0 ? 100000 - move.mate : -100000 - move.mate;
     return Math.round((move.score ?? 0) * 100);
   }
 
-  // One pick per position, not per analysis: the suggestion must not jitter
-  // while killywilliy is still thinking about it.
-  function chooseMove(ordered, fen) {
-    const best = ordered[0];
-    if (!best) return null;
-    if (LEGIT.fen === fen && LEGIT.pick) {
-      const kept = ordered.find((m) => m.uci === LEGIT.pick);
-      if (kept) return kept;
+  // Engine lines arrive per depth and can land out of order, so rank by value
+  // first, then take best / good / bad / awful off that list.
+  function rankMoves(ordered) {
+    if (!ordered.length) return [];
+    const byValue = ordered.slice().sort((a, b) => cpOf(b) - cpOf(a));
+    const seen = new Set();
+    const out = [];
+    for (const index of RANK_INDEX) {
+      const move = byValue[Math.min(index, byValue.length - 1)];
+      if (!move || seen.has(move.uci)) continue;
+      seen.add(move.uci);
+      out.push(move);
     }
-
-    const bestCp = cpOf(best);
-    const pool = ordered.filter((m) => bestCp - cpOf(m) <= PICK.allowance);
-    if (pool.length < 2) {
-      LEGIT.fen = fen;
-      LEGIT.pick = best.uci;
-      return best;
-    }
-
-    LEGIT.count += 1;
-    const dip = LEGIT.count % PICK.dipEvery === 0;
-    const widened = dip ? ordered.filter((m) => bestCp - cpOf(m) <= PICK.dipAllowance) : pool;
-    const candidates = widened.length ? widened : pool;
-    const temperature = dip ? PICK.temperature * 1.8 : PICK.temperature;
-
-    const weights = candidates.map((m) => Math.exp(-Math.max(0, bestCp - cpOf(m)) / temperature));
-    const total = weights.reduce((a, b) => a + b, 0);
-    let roll = Math.random() * total;
-    let picked = candidates[candidates.length - 1];
-    for (let i = 0; i < candidates.length; i++) {
-      roll -= weights[i];
-      if (roll <= 0) {
-        picked = candidates[i];
-        break;
-      }
-    }
-
-    LEGIT.fen = fen;
-    LEGIT.pick = picked.uci;
-    return picked;
+    return out;
   }
 
   const Engine = {
@@ -802,7 +767,7 @@ window.__eyeReportUrl = "";
       this.worker = new Worker(url);
       this.worker.onmessage = (event) => this.onLine(String(event.data));
       this.worker.postMessage("uci");
-      this.worker.postMessage("setoption name MultiPV value 3");
+      this.worker.postMessage("setoption name MultiPV value 8");
       this.worker.postMessage("setoption name Hash value 16");
       log("engine started", source.length);
       if (this.queued) {
@@ -815,7 +780,7 @@ window.__eyeReportUrl = "";
     onLine(line) {
       if (line === "__eye_ready") {
         this.worker.postMessage("uci");
-        this.worker.postMessage("setoption name MultiPV value 3");
+        this.worker.postMessage("setoption name MultiPV value 8");
         return;
       }
       if (line.startsWith("info") && line.includes(" pv ")) {
@@ -863,11 +828,8 @@ window.__eyeReportUrl = "";
 
       if (!ordered.length) return;
 
-      const picked = chooseMove(ordered, EYE.fen || ordered[0].uci);
-      const rest = ordered.filter((m) => m !== picked);
-      EYE.moves = [picked].concat(rest).slice(0, 3);
+      EYE.moves = rankMoves(ordered);
       EYE.best = ordered[0].uci;
-      EYE.pick = picked ? picked.uci : null;
       EYE.status = "ready";
       drawArrows();
       log("moves", EYE.moves.map((m) => `${m.uci} ${m.score ?? "M" + m.mate}`).join(" | "));
@@ -927,35 +889,6 @@ window.__eyeReportUrl = "";
     }, 1100);
   }
 
-  function reroll() {
-    LEGIT.fen = null;
-    LEGIT.pick = null;
-    if (EYE.moves.length) {
-      const ordered = EYE.moves.slice().sort((a, b) => cpOf(b) - cpOf(a));
-      const rolled = chooseMove(ordered, null);
-      if (rolled) {
-        EYE.pick = rolled.uci;
-        EYE.moves = [rolled].concat(EYE.moves.filter((m) => m !== rolled));
-        drawArrows();
-        log("reroll", rolled.uci);
-        toast(`reroll ${rolled.uci}`);
-      }
-    }
-    if (EYE.fen) Engine.analyse(EYE.fen, true);
-  }
-
-
-  function ensureStyle() {
-    if (document.getElementById("__eye_style")) return;
-    const style = document.createElement("style");
-    style.id = "__eye_style";
-    style.textContent = [
-      "@keyframes __eyeIn{from{opacity:0;transform:translate(var(--tx,0px),var(--ty,0px))}to{opacity:1;transform:translate(0,0)}}",
-      "#__eye_layer svg>g{animation:__eyeIn .24s cubic-bezier(.22,.9,.24,1) both}",
-    ].join("");
-    (document.head || document.documentElement).appendChild(style);
-  }
-
   function ensureLayer() {
     if (layer && layer.isConnected) return layer;
     layer = document.createElement("div");
@@ -998,24 +931,16 @@ window.__eyeReportUrl = "";
     const rect = board.getBoundingClientRect();
     if (rect.width < 40 || rect.height < 40) return;
 
-    ensureStyle();
     const root = ensureLayer();
     root.replaceChildren();
 
     const ns = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(ns, "svg");
-    const w = Math.round(rect.width);
-    const h = Math.round(rect.height);
-    svg.setAttribute("width", String(w));
-    svg.setAttribute("height", String(h));
-    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    svg.setAttribute("width", String(Math.round(rect.width)));
+    svg.setAttribute("height", String(Math.round(rect.height)));
     svg.style.cssText = `position:absolute;left:${Math.round(rect.left)}px;top:${Math.round(rect.top)}px;overflow:visible`;
-    const defs = document.createElementNS(ns, "defs");
-    svg.appendChild(defs);
-
-    const lx = (x) => x - rect.left;
-    const ly = (y) => y - rect.top;
-    const pts = (list) => list.map(([x, y]) => `${lx(x).toFixed(1)},${ly(y).toFixed(1)}`).join(" ");
+    const nx = (x) => x - rect.left;
+    const ny = (y) => y - rect.top;
 
     EYE.moves.forEach((move, index) => {
       if (!/^[a-h][1-8][a-h][1-8]/.test(move.uci)) return;
@@ -1036,162 +961,41 @@ window.__eyeReportUrl = "";
       const px = -uy;
       const py = ux;
 
-      const headLen = Math.min(cell * (strong ? 0.40 : 0.32), length * 0.44);
-      const headHalf = Math.min(cell * (strong ? 0.235 : 0.19), length * 0.30);
-      const tail = { x: from.x + ux * cell * 0.20, y: from.y + uy * cell * 0.20 };
-      const tip = { x: to.x + ux * cell * 0.04, y: to.y + uy * cell * 0.04 };
-      const neck = { x: tip.x - ux * headLen, y: tip.y - uy * headLen };
-      const shaftEnd = { x: neck.x + ux * headLen * 0.22, y: neck.y + uy * headLen * 0.22 };
-      const w1 = cell * (strong ? 0.175 : 0.125);
-      const w2 = w1 * 0.86;
+      const tail = { x: from.x + ux * cell * 0.22, y: from.y + uy * cell * 0.22 };
+      const headLen = Math.min(cell * (strong ? 0.36 : 0.30), length * 0.42);
+      const half = Math.min(cell * (strong ? 0.21 : 0.16), length * 0.28);
+      const tip = { x: to.x + ux * cell * 0.06, y: to.y + uy * cell * 0.06 };
+      const baseX = tip.x - ux * headLen;
+      const baseY = tip.y - uy * headLen;
+      const shaftEnd = { x: baseX + ux * headLen * 0.15, y: baseY + uy * headLen * 0.15 };
+      const width = cell * (strong ? 0.19 : 0.13);
+      const alpha = strong ? 0.92 : 0.7;
 
-      const g = document.createElementNS(ns, "g");
-      g.style.setProperty("--tx", `${(-ux * cell * 0.14).toFixed(1)}px`);
-      g.style.setProperty("--ty", `${(-uy * cell * 0.14).toFixed(1)}px`);
-      g.setAttribute("opacity", strong ? "1" : "0.82");
-
-      const gradId = `__eye_grad_${index}`;
-      const grad = document.createElementNS(ns, "linearGradient");
-      grad.setAttribute("id", gradId);
-      grad.setAttribute("gradientUnits", "userSpaceOnUse");
-      grad.setAttribute("x1", String(lx(tail.x)));
-      grad.setAttribute("y1", String(ly(tail.y)));
-      grad.setAttribute("x2", String(lx(tip.x)));
-      grad.setAttribute("y2", String(ly(tip.y)));
-      const stop = (offset, op) => {
-        const s = document.createElementNS(ns, "stop");
-        s.setAttribute("offset", offset);
-        s.setAttribute("stop-color", color);
-        s.setAttribute("stop-opacity", String(op));
-        return s;
-      };
-      grad.appendChild(stop("0", "0.55"));
-      grad.appendChild(stop("1", "1"));
-      defs.appendChild(grad);
-
-      const shaftPoints = [
-        [tail.x + px * w1, tail.y + py * w1],
-        [shaftEnd.x + px * w2, shaftEnd.y + py * w2],
-        [shaftEnd.x - px * w2, shaftEnd.y - py * w2],
-        [tail.x - px * w1, tail.y - py * w1],
-      ];
-      const headPoints = [
-        [tip.x, tip.y],
-        [neck.x + px * headHalf, neck.y + py * headHalf],
-        [neck.x - px * headHalf, neck.y - py * headHalf],
-      ];
-
-      // Landing square wash first: it reads as the target before the arrow does.
-      if (strong) {
-        const wash = document.createElementNS(ns, "rect");
-        wash.setAttribute("x", String(lx(to.x - cell / 2 + cell * 0.04)));
-        wash.setAttribute("y", String(ly(to.y - cell / 2 + cell * 0.04)));
-        wash.setAttribute("width", String(cell * 0.92));
-        wash.setAttribute("height", String(cell * 0.92));
-        wash.setAttribute("rx", String(cell * 0.12));
-        wash.setAttribute("fill", color);
-        wash.setAttribute("opacity", "0.13");
-        g.appendChild(wash);
-      }
-
-      // Wide translucent copy = glow without an SVG filter to pay for.
-      if (strong) {
-        const glowShaft = document.createElementNS(ns, "polygon");
-        glowShaft.setAttribute(
-          "points",
-          pts([
-            [tail.x + px * w1 * 1.9, tail.y + py * w1 * 1.9],
-            [shaftEnd.x + px * w2 * 1.9, shaftEnd.y + py * w2 * 1.9],
-            [shaftEnd.x - px * w2 * 1.9, shaftEnd.y - py * w2 * 1.9],
-            [tail.x - px * w1 * 1.9, tail.y - py * w1 * 1.9],
-          ])
-        );
-        glowShaft.setAttribute("fill", color);
-        glowShaft.setAttribute("opacity", "0.16");
-        g.appendChild(glowShaft);
-
-        const glowHead = document.createElementNS(ns, "polygon");
-        glowHead.setAttribute(
-          "points",
-          pts([
-            [tip.x + ux * cell * 0.06, tip.y + uy * cell * 0.06],
-            [neck.x + px * headHalf * 1.45, neck.y + py * headHalf * 1.45],
-            [neck.x - px * headHalf * 1.45, neck.y - py * headHalf * 1.45],
-          ])
-        );
-        glowHead.setAttribute("fill", color);
-        glowHead.setAttribute("opacity", "0.16");
-        g.appendChild(glowHead);
-      }
-
-      const shaft = document.createElementNS(ns, "polygon");
-      shaft.setAttribute("points", pts(shaftPoints));
-      shaft.setAttribute("fill", `url(#${gradId})`);
-      g.appendChild(shaft);
+      const shaft = document.createElementNS(ns, "line");
+      shaft.setAttribute("x1", String(nx(tail.x)));
+      shaft.setAttribute("y1", String(ny(tail.y)));
+      shaft.setAttribute("x2", String(nx(shaftEnd.x)));
+      shaft.setAttribute("y2", String(ny(shaftEnd.y)));
+      shaft.setAttribute("stroke", color);
+      shaft.setAttribute("stroke-width", String(width));
+      shaft.setAttribute("stroke-linecap", "round");
+      shaft.setAttribute("opacity", String(alpha));
+      svg.appendChild(shaft);
 
       const head = document.createElementNS(ns, "polygon");
-      head.setAttribute("points", pts(headPoints));
-      head.setAttribute("fill", `url(#${gradId})`);
-      g.appendChild(head);
-
-      const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
-
-      // Rank badge: top-right corner of the landing square.
-      const bx = clamp(to.x + cell * 0.27, cell * 0.22, rect.width - cell * 0.22);
-      const by = clamp(to.y - cell * 0.27, cell * 0.22, rect.height - cell * 0.22);
-      const badgeCircle = document.createElementNS(ns, "circle");
-      badgeCircle.setAttribute("cx", String(lx(bx)));
-      badgeCircle.setAttribute("cy", String(ly(by)));
-      badgeCircle.setAttribute("r", String(cell * 0.135));
-      badgeCircle.setAttribute("fill", color);
-      badgeCircle.setAttribute("opacity", strong ? "0.95" : "0.72");
-      g.appendChild(badgeCircle);
-
-      const badgeText = document.createElementNS(ns, "text");
-      badgeText.setAttribute("x", String(lx(bx)));
-      badgeText.setAttribute("y", String(ly(by)));
-      badgeText.setAttribute("fill", "#0b0d10");
-      badgeText.setAttribute("font-size", String(Math.round(cell * 0.185)));
-      badgeText.setAttribute("font-weight", "800");
-      badgeText.setAttribute("font-family", "ui-monospace, Menlo, monospace");
-      badgeText.setAttribute("text-anchor", "middle");
-      badgeText.setAttribute("dominant-baseline", "central");
-      badgeText.textContent = String(index + 1);
-      g.appendChild(badgeText);
-
-      // Eval chip: bottom-left corner, on a dark plate so it survives any board.
-      const score = move.kind === "mate" ? `#${move.mate}` : (move.score ?? 0).toFixed(1);
-      const fontSize = Math.round(cell * (strong ? 0.235 : 0.195));
-      const chipW = Math.max(cell * 0.42, score.length * fontSize * 0.66 + cell * 0.14);
-      const chipH = fontSize * 1.5;
-      const cx = clamp(to.x - cell * 0.28, cell * 0.5, rect.width - cell * 0.5);
-      const cy = clamp(to.y + cell * 0.27, cell * 0.5, rect.height - cell * 0.5);
-
-      const chip = document.createElementNS(ns, "rect");
-      chip.setAttribute("x", String(lx(cx - chipW / 2)));
-      chip.setAttribute("y", String(ly(cy - chipH / 2)));
-      chip.setAttribute("width", String(chipW));
-      chip.setAttribute("height", String(chipH));
-      chip.setAttribute("rx", String(chipH / 2));
-      chip.setAttribute("fill", "rgba(6,8,12,.78)");
-      chip.setAttribute("stroke", color);
-      chip.setAttribute("stroke-width", strong ? "1.2" : "0.8");
-      chip.setAttribute("stroke-opacity", "0.7");
-      g.appendChild(chip);
-
-      const chipText = document.createElementNS(ns, "text");
-      chipText.setAttribute("x", String(lx(cx)));
-      chipText.setAttribute("y", String(ly(cy)));
-      chipText.setAttribute("fill", color);
-      chipText.setAttribute("font-size", String(fontSize));
-      chipText.setAttribute("font-weight", "700");
-      chipText.setAttribute("font-family", "ui-monospace, Menlo, monospace");
-      chipText.setAttribute("text-anchor", "middle");
-      chipText.setAttribute("dominant-baseline", "central");
-      chipText.textContent = score;
-      g.appendChild(chipText);
-
-      svg.appendChild(g);
+      head.setAttribute(
+        "points",
+        [
+          [tip.x, tip.y],
+          [baseX + px * half, baseY + py * half],
+          [baseX - px * half, baseY - py * half],
+        ]
+          .map(([x, y]) => `${nx(x).toFixed(1)},${ny(y).toFixed(1)}`)
+          .join(" ")
+      );
+      head.setAttribute("fill", color);
+      head.setAttribute("opacity", String(alpha));
+      svg.appendChild(head);
     });
 
     root.appendChild(svg);
@@ -1352,7 +1156,6 @@ window.__eyeReportUrl = "";
   // it back. Fingers land on the board, so this listens in the capture phase
   // and never blocks the site's own touches.
   let tapTimes = [];
-  let lastTwoTap = 0;
   let tapArmed = false;
 
   function toggleHud() {
@@ -1377,17 +1180,6 @@ window.__eyeReportUrl = "";
       if (!event.touches) return;
       const now = performance.now();
 
-      // Two fingers, double tap: re-roll the recommendation.
-      if (event.touches.length === 2) {
-        if (now - lastTwoTap < 700) {
-          lastTwoTap = 0;
-          reroll();
-        } else {
-          lastTwoTap = now;
-        }
-        return;
-      }
-
       // Four fingers, one tap: flip the arrow mirror by hand.
       if (event.touches.length === 4) {
         toggleMirror();
@@ -1410,9 +1202,6 @@ window.__eyeReportUrl = "";
       if (key === "h") {
         event.preventDefault();
         toggleHud();
-      } else if (key === "m") {
-        event.preventDefault();
-        reroll();
       } else if (key === "f") {
         event.preventDefault();
         toggleMirror();
@@ -1444,9 +1233,8 @@ window.__eyeReportUrl = "";
     findTakeGame,
     takeFen,
     scanOnce,
-    chooseMove,
+    rankMoves,
     cpOf,
-    LEGIT,
   };
 
   if (document.readyState === "loading") {
