@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.0.1
-// @description  Reads the board, runs Stockfish, draws four ranked move arrows
+// @version      2.0.2
+// @description  Reads the board, runs Stockfish, draws four ranked move arrows with evals
 // @author       killywilliy
 // @match        https://taketaketake.com/*
 // @match        https://*.taketaketake.com/*
