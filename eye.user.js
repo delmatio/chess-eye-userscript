@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.1.2
+// @version      2.1.3
 // @description  Reads the board, runs Stockfish, draws smooth curved move arrows with Win / Legit / Lose modes
 // @author       killywilliy
 // @match        https://taketaketake.com/*
 // @match        https://*.taketaketake.com/*
-// @updateURL    https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscript@main/eye.user.js
-// @downloadURL  https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscript@main/eye.user.js
+// @updateURL    https://raw.githubusercontent.com/delmatio/chess-eye-userscript/main/eye.user.js
+// @downloadURL  https://raw.githubusercontent.com/delmatio/chess-eye-userscript/main/eye.user.js
 // @run-at       document-start
 // @grant        none
 // @noframes
