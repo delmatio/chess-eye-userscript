@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.0.2
+// @version      2.0.3
 // @description  Reads the board, runs Stockfish, draws four ranked move arrows with evals
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -942,6 +942,10 @@ window.__eyeReportUrl = "";
     const nx = (x) => x - rect.left;
     const ny = (y) => y - rect.top;
 
+    // Chips already on the board, so the next one can step aside instead of
+    // landing on top of it.
+    const placed = [];
+
     EYE.moves.forEach((move, index) => {
       if (!/^[a-h][1-8][a-h][1-8]/.test(move.uci)) return;
 
@@ -997,30 +1001,58 @@ window.__eyeReportUrl = "";
       head.setAttribute("opacity", String(alpha));
       svg.appendChild(head);
 
-      // Eval in centipawns, pinned to the landing square and nudged sideways so
-      // it never sits under the arrowhead. Dark outline keeps it legible on
-      // both the light and the dark squares.
+      // Eval chip pinned to the middle of the arrow and pushed off the line, so
+      // it rides with its own arrow instead of floating at the edge of the
+      // board. Dark plate underneath, coloured number on top.
       const raw = typeof move.score === "number" ? move.score : 0;
       const shown = Math.abs(raw) < 0.05 ? 0 : raw;
       const value = move.kind === "mate" ? `#${move.mate}` : `${shown > 0 ? "+" : ""}${shown.toFixed(1)}`;
-      const fontSize = Math.round(cell * (strong ? 0.26 : 0.22));
-      const off = cell * 0.46;
-      const labelX = Math.max(cell * 0.3, Math.min(rect.width - cell * 0.3, to.x + px * off));
-      const labelY = Math.max(cell * 0.3, Math.min(rect.height - cell * 0.3, to.y + py * off));
+      const fontSize = Math.round(cell * (strong ? 0.25 : 0.22));
+      const chipH = Math.round(fontSize * 1.7);
+      const chipW = Math.round(value.length * fontSize * 0.66) + Math.round(fontSize);
+      const rx = chipH / 2;
+
+      // Board-local midpoint of the shaft, then sideways off the line.
+      let cx = (from.x + to.x) / 2 - rect.left + px * cell * 0.66;
+      let cy = (from.y + to.y) / 2 - rect.top + py * cell * 0.66;
+      const minX = chipW / 2 + 2;
+      const maxX = rect.width - chipW / 2 - 2;
+      const minY = chipH / 2 + 2;
+      const maxY = rect.height - chipH / 2 - 2;
+      cx = Math.min(maxX, Math.max(minX, cx));
+      cy = Math.min(maxY, Math.max(minY, cy));
+
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const clash = placed.some(
+          (r) => Math.abs(r.x - cx) < (r.w + chipW) / 2 + 3 && Math.abs(r.y - cy) < (r.h + chipH) / 2 + 3
+        );
+        if (!clash) break;
+        cy = Math.min(maxY, Math.max(minY, cy + (attempt % 2 === 0 ? 1 : -1) * (chipH + 5)));
+      }
+      placed.push({ x: cx, y: cy, w: chipW, h: chipH });
+
+      const plate = document.createElementNS(ns, "rect");
+      plate.setAttribute("x", String((cx - chipW / 2).toFixed(1)));
+      plate.setAttribute("y", String((cy - chipH / 2).toFixed(1)));
+      plate.setAttribute("width", String(chipW));
+      plate.setAttribute("height", String(chipH));
+      plate.setAttribute("rx", String(rx));
+      plate.setAttribute("fill", "rgba(6,8,11,.88)");
+      plate.setAttribute("stroke", color);
+      plate.setAttribute("stroke-width", "1.5");
+      plate.setAttribute("stroke-opacity", String(alpha));
+      plate.setAttribute("opacity", String(alpha));
+      svg.appendChild(plate);
 
       const label = document.createElementNS(ns, "text");
-      label.setAttribute("x", String(nx(labelX)));
-      label.setAttribute("y", String(ny(labelY)));
+      label.setAttribute("x", String(cx.toFixed(1)));
+      label.setAttribute("y", String(cy.toFixed(1)));
       label.setAttribute("fill", color);
       label.setAttribute("font-size", String(fontSize));
       label.setAttribute("font-weight", "700");
       label.setAttribute("font-family", "ui-monospace, Menlo, monospace");
       label.setAttribute("text-anchor", "middle");
       label.setAttribute("dominant-baseline", "central");
-      label.setAttribute("paint-order", "stroke");
-      label.setAttribute("stroke", "rgba(0,0,0,.72)");
-      label.setAttribute("stroke-width", String(Math.max(2, cell * 0.075)));
-      label.setAttribute("stroke-linejoin", "round");
       label.setAttribute("opacity", String(alpha));
       label.textContent = value;
       svg.appendChild(label);
@@ -1263,6 +1295,7 @@ window.__eyeReportUrl = "";
     scanOnce,
     rankMoves,
     cpOf,
+    drawArrows,
   };
 
   if (document.readyState === "loading") {
