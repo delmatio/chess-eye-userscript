@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.3.0
+// @version      2.3.1
 // @description  Reads the board, runs Stockfish 19 WASM (fallback SF10), draws smooth curved move arrows with Win / Legit / Lose modes
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -2236,8 +2236,8 @@ window.__eyeReportUrl = "";
       "position:fixed",
       "left:0",
       "bottom:0",
-      "width:38px",
-      "height:38px",
+      "width:44px",
+      "height:44px",
       "z-index:2147483647",
       "background:transparent",
       "border:none",
@@ -2268,6 +2268,40 @@ window.__eyeReportUrl = "";
     return peekEl;
   }
 
+  const PEEK_STATES = [
+    ["win", null],
+    ["legit", "soft"],
+    ["legit", "medium"],
+    ["legit", "strong"],
+    ["lose", null],
+  ];
+
+  function currentPeekStateIdx() {
+    if (EYE.mode === "win") return 0;
+    if (EYE.mode === "lose") return 4;
+    const lvlIdx = LEGIT_LEVELS.indexOf(EYE.legitLevel);
+    return lvlIdx >= 0 ? 1 + lvlIdx : 2;
+  }
+
+  function applyPeekState(idx) {
+    const entry = PEEK_STATES[idx];
+    if (!entry) return;
+    const [nextMode, nextLevel] = entry;
+    EYE.mode = nextMode;
+    if (nextLevel) EYE.legitLevel = nextLevel;
+    saveCfg();
+    renderHud();
+    log("mode", EYE.mode, EYE.legitLevel);
+    const label =
+      nextMode === "win"
+        ? "Режим: Победа"
+        : nextMode === "legit"
+        ? `Режим: Легит (${LEGIT_PRESETS[EYE.legitLevel].label})`
+        : "Режим: Проигрыш";
+    toast(label);
+    Engine.reselect();
+  }
+
   function installPeekButton() {
     if (peekArmed) return;
     peekArmed = true;
@@ -2277,12 +2311,33 @@ window.__eyeReportUrl = "";
     let activeTouchId = null;
     let activePointerId = null;
     let keyPeeking = false;
+    let slideStartX = 0;
+    let slideBaseIdx = 2;
+    let slideStep = 0;
 
     const releaseAll = () => {
       activeTouchId = null;
       activePointerId = null;
       keyPeeking = false;
+      slideStep = 0;
       setPeeking(false);
+    };
+
+    const startSlide = (clientX) => {
+      slideStartX = Number.isFinite(clientX) ? clientX : 0;
+      slideBaseIdx = currentPeekStateIdx();
+      slideStep = 0;
+    };
+
+    const updateSlide = (clientX) => {
+      if (!Number.isFinite(clientX)) return;
+      const dx = clientX - slideStartX;
+      const step = Math.abs(dx) < 28 ? 0 : Math.trunc((dx - Math.sign(dx) * 10) / 38);
+      if (step === slideStep) return;
+      slideStep = step;
+      const len = PEEK_STATES.length;
+      const nextIdx = ((slideBaseIdx + step) % len + len) % len;
+      applyPeekState(nextIdx);
     };
 
     listen(
@@ -2294,9 +2349,26 @@ window.__eyeReportUrl = "";
         if (e.stopPropagation) e.stopPropagation();
         const t = e.changedTouches && e.changedTouches[0];
         activeTouchId = t ? t.identifier : 0;
+        startSlide(t ? t.clientX : 0);
         setPeeking(true);
       },
       { passive: false }
+    );
+
+    listen(
+      window,
+      "touchmove",
+      (e) => {
+        if (activeTouchId === null) return;
+        const list = e.changedTouches || e.touches || [];
+        for (let i = 0; i < list.length; i++) {
+          if (list[i].identifier === activeTouchId) {
+            updateSlide(list[i].clientX);
+            break;
+          }
+        }
+      },
+      { passive: true, capture: true }
     );
 
     const onTouchEnd = (e) => {
@@ -2307,6 +2379,7 @@ window.__eyeReportUrl = "";
         Array.from(e.changedTouches || []).some((t) => t.identifier === activeTouchId);
       if (!lifted) return;
       activeTouchId = null;
+      slideStep = 0;
       if (activePointerId === null && !keyPeeking) setPeeking(false);
     };
     listen(window, "touchend", onTouchEnd, { passive: true, capture: true });
@@ -2318,13 +2391,26 @@ window.__eyeReportUrl = "";
       if (e.cancelable) e.preventDefault();
       if (e.stopPropagation) e.stopPropagation();
       activePointerId = e.pointerId;
+      startSlide(e.clientX);
       setPeeking(true);
     });
+
+    listen(
+      window,
+      "pointermove",
+      (e) => {
+        if (activePointerId === null) return;
+        if (e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+        updateSlide(e.clientX);
+      },
+      { passive: true, capture: true }
+    );
 
     const onPointerEnd = (e) => {
       if (activePointerId === null) return;
       if (e.pointerId !== undefined && e.pointerId !== activePointerId) return;
       activePointerId = null;
+      slideStep = 0;
       if (activeTouchId === null && !keyPeeking) setPeeking(false);
     };
     listen(window, "pointerup", onPointerEnd, { passive: true, capture: true });
@@ -2474,10 +2560,37 @@ window.__eyeReportUrl = "";
         "white-space:nowrap",
         "transition:background .15s,color .15s,border-color .15s",
       ].join(";");
+      let lastTapAt = 0;
+      const fire = () => {
+        if (hudEl.__dragMoved) return;
+        const now = performance.now();
+        if (now - lastTapAt < 320) return;
+        lastTapAt = now;
+        onTap();
+      };
+      // Handle touchend directly so multi-touch (holding #__eye_peek with another
+      // finger) activates buttons even when iOS Safari suppresses synthetic click.
+      listen(
+        btn,
+        "touchend",
+        (e) => {
+          if (e && e.touches && e.touches.length >= 3) return;
+          if (hudEl.__dragMoved) return;
+          if (e && e.cancelable) e.preventDefault();
+          if (e && e.stopPropagation) e.stopPropagation();
+          fire();
+        },
+        { passive: false }
+      );
+      listen(btn, "pointerup", (e) => {
+        if (e && e.pointerType === "touch") return;
+        if (e && e.button && e.button !== 0) return;
+        if (e && e.stopPropagation) e.stopPropagation();
+        fire();
+      });
       listen(btn, "click", (e) => {
         if (e && e.stopPropagation) e.stopPropagation();
-        if (hudEl.__dragMoved) return;
-        onTap();
+        fire();
       });
       return btn;
     };
@@ -2523,7 +2636,7 @@ window.__eyeReportUrl = "";
       if (e.stopPropagation) e.stopPropagation();
       hudEl.__dragMoved = false;
       const rect = hudEl.getBoundingClientRect ? hudEl.getBoundingClientRect() : { left: 10, top: 8 };
-      drag = { sx: e.clientX, sy: e.clientY, bx: rect.left, by: rect.top };
+      drag = { id: e.pointerId, sx: e.clientX, sy: e.clientY, bx: rect.left, by: rect.top };
     });
 
     listen(
@@ -2531,9 +2644,10 @@ window.__eyeReportUrl = "";
       "pointermove",
       (e) => {
         if (!drag) return;
+        if (e.pointerId !== undefined && drag.id !== undefined && e.pointerId !== drag.id) return;
         const dx = e.clientX - drag.sx;
         const dy = e.clientY - drag.sy;
-        if (!hudEl.__dragMoved && Math.hypot(dx, dy) < 10) return;
+        if (!hudEl.__dragMoved && Math.hypot(dx, dy) < 12) return;
         hudEl.__dragMoved = true;
         EYE.hudPos = { left: drag.bx + dx, top: drag.by + dy };
         applyHudPosition();
@@ -2541,14 +2655,17 @@ window.__eyeReportUrl = "";
       { passive: true }
     );
 
-    listen(window, "pointerup", () => {
+    const endDrag = (e) => {
       if (!drag) return;
+      if (e && e.pointerId !== undefined && drag.id !== undefined && e.pointerId !== drag.id) return;
       if (hudEl.__dragMoved) saveCfg();
       drag = null;
       setTimeout(() => {
         if (hudEl) hudEl.__dragMoved = false;
       }, 40);
-    });
+    };
+    listen(window, "pointerup", endDrag);
+    listen(window, "pointercancel", endDrag);
 
     host.appendChild(hudEl);
     return hudEl;
