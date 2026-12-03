@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.2.0
+// @version      2.3.0
 // @description  Reads the board, runs Stockfish 19 WASM (fallback SF10), draws smooth curved move arrows with Win / Legit / Lose modes
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -118,6 +118,7 @@ window.__eyeReportUrl = "";
           mode: EYE.mode,
           legitLevel: EYE.legitLevel,
           hudPos: EYE.hudPos,
+          peekOnly: EYE.peekOnly,
         })
       );
     } catch (_) {
@@ -139,6 +140,10 @@ window.__eyeReportUrl = "";
     hudPos: savedCfg.hudPos && Number.isFinite(savedCfg.hudPos.left) && Number.isFinite(savedCfg.hudPos.top)
       ? savedCfg.hudPos
       : null,
+    peekOnly: typeof savedCfg.peekOnly === "boolean" ? savedCfg.peekOnly : true,
+    peeking: false,
+    thinkMs: 0,
+    fenSince: 0,
     picked: null,
     moves: [],
     best: null,
@@ -151,6 +156,14 @@ window.__eyeReportUrl = "";
     log: [],
     hidden: false,
   });
+
+  let peekArmed = false;
+
+  function isOverlayShown() {
+    if (EYE.hidden) return false;
+    if (EYE.peekOnly && peekArmed && !EYE.peeking) return false;
+    return true;
+  }
 
   const log = (...parts) => {
     const line = parts.join(" ");
@@ -225,8 +238,9 @@ window.__eyeReportUrl = "";
 
   function badge() {
     if (!document.documentElement) return;
+    renderPeekDot();
     renderHud();
-    if (EYE.hidden) {
+    if (!isOverlayShown()) {
       if (badgeEl) badgeEl.style.display = "none";
       return;
     }
@@ -945,6 +959,65 @@ window.__eyeReportUrl = "";
     return false;
   }
 
+  // Scores how natural a move looks to a human: castling & development get a
+  // small boost, awkward back-rank retreats and underpromotions get penalized.
+  function humanNaturalness(move, parsed, fullMove) {
+    if (!parsed || !move || !/^[a-h][1-8][a-h][1-8]/.test(move.uci)) return 0;
+    const fromIdx = squareIndex(move.uci.slice(0, 2));
+    const toIdx = squareIndex(move.uci.slice(2, 4));
+    if (fromIdx < 0 || toIdx < 0) return 0;
+
+    const mover = parsed.board[fromIdx];
+    if (!mover) return 0;
+    const target = parsed.board[toIdx];
+    const isWhite = mover === mover.toUpperCase();
+    const role = mover.toLowerCase();
+
+    const fromFile = fromIdx % 8;
+    const fromRank = Math.floor(fromIdx / 8);
+    const toFile = toIdx % 8;
+    const toRank = Math.floor(toIdx / 8);
+    const backRank = isWhite ? 0 : 7;
+
+    let nat = 0;
+    if (role === "k" && fromRank === backRank && Math.abs(toFile - fromFile) === 2) nat += 12;
+    if ((role === "n" || role === "b") && fromRank === backRank && toRank !== backRank && toFile >= 1 && toFile <= 6) {
+      nat += 9;
+    }
+    if ((role === "n" || role === "b") && fromRank !== backRank && toRank === backRank && !target && fullMove <= 18) {
+      nat -= 10;
+    }
+    if (role === "r" && fromRank === backRank && Math.abs(toRank - fromRank) === 1 && toFile === fromFile && !target && fullMove <= 14) {
+      nat -= 10;
+    }
+    if (target && isWhite !== (target === target.toUpperCase())) nat += 6;
+    if ((toFile === 3 || toFile === 4) && (toRank === 3 || toRank === 4)) nat += 4;
+    if (move.uci.length >= 5 && move.uci[4] !== "q") nat -= 12;
+
+    return Math.max(-12, Math.min(14, nat));
+  }
+
+  function computeThinkMs(list, fen) {
+    if (!list || !list.length) return 1500;
+    const byValue = sortByStrength(list);
+    const best = byValue[0];
+    const gap = byValue.length > 1 ? cpOf(best) - cpOf(byValue[1]) : 999;
+    const fenParts = String(fen || "").trim().split(/\s+/);
+    const fullMove = Number(fenParts[5] || 10);
+    const r = hash01(`pace|${fenParts.slice(0, 4).join(" ")}|${sessionSalt}`);
+
+    if ((best.kind === "mate" && best.mate === 1) || isObviousCapture(best, byValue, fen)) {
+      return Math.round(700 + r * 800);
+    }
+    if (Number.isFinite(fullMove) && fullMove <= 4) {
+      return Math.round(1200 + r * 1500);
+    }
+    if (gap >= 95 && byValue.length > 2) {
+      return Math.round(4200 + r * 3800);
+    }
+    return Math.round(2100 + r * 2800);
+  }
+
   // Win mode: smooth human-friendly winning (allows slight natural variation
   // among near-equal top lines while never dropping an advantage), plus
   // deep top-2 lines and contrasting bad/awful moves.
@@ -1033,19 +1106,21 @@ window.__eyeReportUrl = "";
     const fenKey = fenParts.slice(0, 4).join(" ");
     const fullMove = Number(fenParts[5] || 99);
     const isOpening = Number.isFinite(fullMove) && fullMove <= 3;
+    const parsed = parseFenBoard(fen);
     // One roll per position, shared by every level. The dial then only shifts
     // the target, so 75% is always looser than 83%, and 83% looser than 90%.
     const roll = hash01(`${fenKey}|${sessionSalt}`);
+    const criticalSave = bestCp >= -80 && cpOf(byValue[1]) <= -160 && secondGap >= 130;
 
     let chosen = null;
     let altOffset = 55;
 
-    // Humans spot mate-in-1 and glaring captures/recaptures almost always.
+    // Humans spot mate-in-1, glaring captures, and critical defensive saves almost always.
     if (best.kind === "mate" && best.mate === 1) {
       chosen = best;
     } else if (isObviousCapture(best, byValue, fen)) {
       chosen = best;
-    } else if (secondGap >= 200 || (best.kind === "mate" && best.mate > 0 && best.mate <= 3)) {
+    } else if (secondGap >= 200 || criticalSave || (best.kind === "mate" && best.mate > 0 && best.mate <= 3)) {
       chosen = roll < preset.strength || secondGap > 350 ? best : byValue[1];
     } else {
       const scale = bestCp <= -200 ? 0.7 : bestCp >= 400 ? 1.15 : 1;
@@ -1058,12 +1133,14 @@ window.__eyeReportUrl = "";
       // visibly updates the chosen arrow whenever candidates exist.
       const lo = (isOpening ? preset.openMin : preset.minDrift) * scale;
       const hi = (isOpening ? preset.openMax : preset.maxDrift) * scale;
-      const drift = lo + (hi - lo) * roll;
+      const shapedRoll = Math.pow(roll, 1.15);
+      const drift = lo + (hi - lo) * shapedRoll;
       altOffset = Math.max(45, Math.round(drift + 35));
 
       let bestDiff = Infinity;
       for (const m of cand) {
-        const diff = Math.abs(bestCp - cpOf(m) - drift);
+        const nat = humanNaturalness(m, parsed, fullMove);
+        const diff = Math.abs(bestCp - cpOf(m) - drift) - nat * 0.55;
         if (diff < bestDiff) {
           bestDiff = diff;
           chosen = m;
@@ -1482,7 +1559,9 @@ window.__eyeReportUrl = "";
       EYE.moves = selected;
       EYE.best = sorted[0] ? sorted[0].uci : selected[0].uci;
       EYE.picked = picked ? picked.uci : null;
+      EYE.thinkMs = computeThinkMs(list, fen || EYE.fen);
       EYE.status = "ready";
+      renderPeekDot();
       drawArrows();
       renderHud();
       log("moves", `[${EYE.mode}]`, selected.map((m) => `${m.picked ? "*" : ""}${m.uci} ${m.score ?? "M" + m.mate}`).join(" | "));
@@ -1545,6 +1624,7 @@ window.__eyeReportUrl = "";
   let toastTimer = 0;
 
   function toast(text) {
+    if (!isOverlayShown()) return;
     if (!document.body || typeof document.body.appendChild !== "function") return;
     if (!toastEl) {
       toastEl = document.createElement("div");
@@ -1863,9 +1943,10 @@ window.__eyeReportUrl = "";
 
   function drawArrows() {
     const board = EYE.board;
-    if (EYE.hidden) {
+    if (!isOverlayShown()) {
       const el = document.getElementById("__eye_layer");
       if (el) el.replaceChildren();
+      EYE.rect = null;
       return;
     }
     if (!board || !EYE.moves.length) return;
@@ -1901,7 +1982,11 @@ window.__eyeReportUrl = "";
       const isPrimary = move.picked || (!move.role && index === 0);
       const alpha = isPrimary ? 0.94 : isMuted && EYE.mode === "legit" ? 0.52 : 0.8;
       const glowOpacity = isPrimary ? 0.25 : isMuted && EYE.mode === "legit" ? 0.08 : 0.14;
-      const delay = index * 65;
+      const snappy = EYE.peekOnly && EYE.peeking;
+      const delay = index * (snappy ? 16 : 65);
+      const drawMs = snappy ? 110 : 340;
+      const fadeMs = snappy ? 90 : 240;
+      const headOff = snappy ? 30 : 150;
       const blur = (cell * 0.055).toFixed(1);
 
       const gradId = `__eye_g_${index}`;
@@ -1935,7 +2020,7 @@ window.__eyeReportUrl = "";
       glow.setAttribute("stroke-width", (plan.width * 1.9).toFixed(1));
       glow.setAttribute("stroke-linecap", "round");
       glow.setAttribute("stroke-opacity", String(glowOpacity));
-      glow.style.cssText = `filter:blur(${blur}px);animation:__eyeFade 300ms ease-out ${delay}ms both`;
+      glow.style.cssText = `filter:blur(${blur}px);animation:__eyeFade ${fadeMs}ms ease-out ${delay}ms both`;
       g.appendChild(glow);
 
       // Unified outer casing: group-level opacity eliminates any double-alpha seam.
@@ -1951,7 +2036,7 @@ window.__eyeReportUrl = "";
       casing.style.cssText = [
         `stroke-dasharray:${plan.shaftLen.toFixed(1)}`,
         `stroke-dashoffset:${plan.shaftLen.toFixed(1)}`,
-        `animation:__eyeDraw 340ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
+        `animation:__eyeDraw ${drawMs}ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
       ].join(";");
       casingGroup.appendChild(casing);
 
@@ -1961,7 +2046,7 @@ window.__eyeReportUrl = "";
       headCasing.setAttribute("stroke", "#05070e");
       headCasing.setAttribute("stroke-width", "3.2");
       headCasing.setAttribute("stroke-linejoin", "round");
-      headCasing.style.cssText = `animation:__eyeFade 240ms ease-out ${delay + 150}ms both`;
+      headCasing.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
       casingGroup.appendChild(headCasing);
       g.appendChild(casingGroup);
 
@@ -1978,14 +2063,14 @@ window.__eyeReportUrl = "";
       shaft.style.cssText = [
         `stroke-dasharray:${plan.shaftLen.toFixed(1)}`,
         `stroke-dashoffset:${plan.shaftLen.toFixed(1)}`,
-        `animation:__eyeDraw 340ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
+        `animation:__eyeDraw ${drawMs}ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
       ].join(";");
       bodyGroup.appendChild(shaft);
 
       const head = document.createElementNS(ns, "path");
       head.setAttribute("d", plan.headD);
       head.setAttribute("fill", pal.to);
-      head.style.cssText = `animation:__eyeFade 240ms ease-out ${delay + 150}ms both`;
+      head.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
       bodyGroup.appendChild(head);
       g.appendChild(bodyGroup);
 
@@ -2000,7 +2085,7 @@ window.__eyeReportUrl = "";
         ring.setAttribute("stroke", pal.to);
         ring.setAttribute("stroke-width", "1.5");
         ring.setAttribute("stroke-opacity", "0.68");
-        ring.style.cssText = `animation:__eyeFade 260ms ease-out ${delay + 160}ms both`;
+        ring.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
         g.appendChild(ring);
       }
 
@@ -2016,7 +2101,7 @@ window.__eyeReportUrl = "";
       const pos = placeChip(plan, plans, placed, rect, chipW, chipH);
       placed.push({ x: pos.x, y: pos.y, w: chipW, h: chipH });
 
-      const chipIn = `animation:__eyeFade 240ms ease-out ${delay + 150}ms both`;
+      const chipIn = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
 
       const plate = document.createElementNS(ns, "rect");
       plate.setAttribute("x", String((pos.x - chipW / 2).toFixed(1)));
@@ -2076,8 +2161,202 @@ window.__eyeReportUrl = "";
   let hudEl = null;
   let hudButtons = {};
   let hudDot = null;
+  let hudPaceEl = null;
+  let hudPinBtn = null;
   let hudMirrorBtn = null;
   let hudHideBtn = null;
+  let peekEl = null;
+  let peekDot = null;
+
+  function listen(target, event, handler, opts) {
+    if (target && typeof target.addEventListener === "function") {
+      target.addEventListener(event, handler, opts);
+    }
+  }
+
+  function hideOverlayNow() {
+    const el = document.getElementById("__eye_layer");
+    if (el) el.replaceChildren();
+    if (layer) layer.replaceChildren();
+    EYE.rect = null;
+    if (badgeEl) badgeEl.style.display = "none";
+    if (hudEl) hudEl.style.display = "none";
+    if (toastEl) toastEl.style.opacity = "0";
+  }
+
+  function setPeeking(next) {
+    const target = Boolean(next);
+    if (EYE.peeking === target) return;
+    EYE.peeking = target;
+    if (!isOverlayShown()) {
+      hideOverlayNow();
+      return;
+    }
+    badge();
+    drawArrows();
+  }
+
+  function togglePeekOnly() {
+    EYE.peekOnly = !EYE.peekOnly;
+    saveCfg();
+    log("peekOnly", EYE.peekOnly ? "hold" : "pinned");
+    if (!isOverlayShown()) {
+      hideOverlayNow();
+    } else {
+      badge();
+      drawArrows();
+      toast(EYE.peekOnly ? "Скрытно: зажмите угол" : "Закреплено: всегда видно");
+    }
+  }
+
+  function renderPeekDot() {
+    if (!peekEl) return;
+    if (EYE.hidden) {
+      peekEl.style.display = "none";
+      return;
+    }
+    peekEl.style.display = "block";
+    if (peekDot) {
+      peekDot.style.background =
+        EYE.status === "ready" ? "rgba(148,163,184,.13)" : "rgba(148,163,184,.04)";
+    }
+  }
+
+  function ensurePeekButton() {
+    if (peekEl && peekEl.isConnected) return peekEl;
+    const host =
+      document.body && typeof document.body.appendChild === "function"
+        ? document.body
+        : document.documentElement;
+    if (!host || typeof host.appendChild !== "function") return null;
+
+    peekEl = document.createElement("div");
+    peekEl.id = "__eye_peek";
+    peekEl.style.cssText = [
+      "position:fixed",
+      "left:0",
+      "bottom:0",
+      "width:38px",
+      "height:38px",
+      "z-index:2147483647",
+      "background:transparent",
+      "border:none",
+      "padding:0",
+      "margin:0",
+      "user-select:none",
+      "-webkit-user-select:none",
+      "-webkit-touch-callout:none",
+      "-webkit-tap-highlight-color:transparent",
+      "touch-action:none",
+      "pointer-events:auto",
+    ].join(";");
+
+    peekDot = document.createElement("span");
+    peekDot.style.cssText = [
+      "position:absolute",
+      "left:5px",
+      "bottom:5px",
+      "width:3px",
+      "height:3px",
+      "border-radius:50%",
+      "pointer-events:none",
+      "background:rgba(148,163,184,.05)",
+    ].join(";");
+    peekEl.appendChild(peekDot);
+
+    host.appendChild(peekEl);
+    return peekEl;
+  }
+
+  function installPeekButton() {
+    if (peekArmed) return;
+    peekArmed = true;
+    const el = ensurePeekButton();
+    if (!el) return;
+
+    let activeTouchId = null;
+    let activePointerId = null;
+    let keyPeeking = false;
+
+    const releaseAll = () => {
+      activeTouchId = null;
+      activePointerId = null;
+      keyPeeking = false;
+      setPeeking(false);
+    };
+
+    listen(
+      el,
+      "touchstart",
+      (e) => {
+        if (e.touches && e.touches.length >= 3) return;
+        if (e.cancelable) e.preventDefault();
+        if (e.stopPropagation) e.stopPropagation();
+        const t = e.changedTouches && e.changedTouches[0];
+        activeTouchId = t ? t.identifier : 0;
+        setPeeking(true);
+      },
+      { passive: false }
+    );
+
+    const onTouchEnd = (e) => {
+      if (activeTouchId === null) return;
+      const lifted =
+        !e.touches ||
+        e.touches.length === 0 ||
+        Array.from(e.changedTouches || []).some((t) => t.identifier === activeTouchId);
+      if (!lifted) return;
+      activeTouchId = null;
+      if (activePointerId === null && !keyPeeking) setPeeking(false);
+    };
+    listen(window, "touchend", onTouchEnd, { passive: true, capture: true });
+    listen(window, "touchcancel", onTouchEnd, { passive: true, capture: true });
+
+    listen(el, "pointerdown", (e) => {
+      if (e.pointerType === "touch") return;
+      if (e.button && e.button !== 0) return;
+      if (e.cancelable) e.preventDefault();
+      if (e.stopPropagation) e.stopPropagation();
+      activePointerId = e.pointerId;
+      setPeeking(true);
+    });
+
+    const onPointerEnd = (e) => {
+      if (activePointerId === null) return;
+      if (e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+      activePointerId = null;
+      if (activeTouchId === null && !keyPeeking) setPeeking(false);
+    };
+    listen(window, "pointerup", onPointerEnd, { passive: true, capture: true });
+    listen(window, "pointercancel", onPointerEnd, { passive: true, capture: true });
+
+    listen(el, "contextmenu", (e) => {
+      if (e && e.preventDefault) e.preventDefault();
+    });
+
+    listen(window, "keydown", (e) => {
+      if (e.code !== "Backquote" || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      const tgt = e.target;
+      const tag = tgt && tgt.tagName ? String(tgt.tagName).toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || (tgt && tgt.isContentEditable)) return;
+      if (e.repeat) return;
+      keyPeeking = true;
+      setPeeking(true);
+    });
+
+    listen(window, "keyup", (e) => {
+      if (e.code !== "Backquote" || !keyPeeking) return;
+      keyPeeking = false;
+      if (activeTouchId === null && activePointerId === null) setPeeking(false);
+    });
+
+    listen(window, "blur", releaseAll);
+    listen(document, "visibilitychange", () => {
+      if (document.hidden) releaseAll();
+    });
+
+    renderPeekDot();
+  }
 
   function setMode(nextMode) {
     if (!MODES.includes(nextMode)) return;
@@ -2175,11 +2454,10 @@ window.__eyeReportUrl = "";
     hudDot.style.cssText = "width:7px;height:7px;border-radius:50%;margin:0 4px 0 3px;flex:none;background:#f59e0b";
     hudEl.appendChild(hudDot);
 
-    const listen = (target, event, handler, opts) => {
-      if (target && typeof target.addEventListener === "function") {
-        target.addEventListener(event, handler, opts);
-      }
-    };
+    hudPaceEl = document.createElement("span");
+    hudPaceEl.style.cssText = "font:700 10px/1 " + FONT + ";margin:0 3px 0 0;min-width:22px;text-align:center;color:#fbbf24";
+    hudPaceEl.textContent = "✓";
+    hudEl.appendChild(hudPaceEl);
 
     const makeBtn = (text, onTap) => {
       const btn = document.createElement("button");
@@ -2217,6 +2495,11 @@ window.__eyeReportUrl = "";
     hudMirrorBtn.title = "Перевернуть доску (Ctrl+Shift+F)";
     hudMirrorBtn.style.padding = "6px 7px";
     hudEl.appendChild(hudMirrorBtn);
+
+    hudPinBtn = makeBtn("🔒", () => togglePeekOnly());
+    hudPinBtn.title = "Режим показа: удержание / закрепить (Ctrl+Shift+P)";
+    hudPinBtn.style.padding = "6px 7px";
+    hudEl.appendChild(hudPinBtn);
 
     hudHideBtn = makeBtn("✕", () => toggleHud());
     hudHideBtn.title = "Скрыть HUD (3 пальца ×3 / Ctrl+Shift+H)";
@@ -2272,7 +2555,7 @@ window.__eyeReportUrl = "";
   }
 
   function renderHud() {
-    if (EYE.hidden) {
+    if (!isOverlayShown()) {
       if (hudEl) hudEl.style.display = "none";
       return;
     }
@@ -2289,6 +2572,22 @@ window.__eyeReportUrl = "";
     if (hudButtons.legit) {
       hudButtons.legit.textContent =
         EYE.mode === "legit" ? `Легит ${LEGIT_PRESETS[EYE.legitLevel].label}` : "Легит";
+    }
+
+    if (hudPinBtn) {
+      hudPinBtn.textContent = EYE.peekOnly ? "🔒" : "📌";
+    }
+
+    if (hudPaceEl) {
+      const elapsed = EYE.fenSince ? performance.now() - EYE.fenSince : Infinity;
+      if (EYE.fenSince && EYE.thinkMs && elapsed < EYE.thinkMs) {
+        const leftSec = Math.max(1, Math.ceil((EYE.thinkMs - elapsed) / 1000));
+        hudPaceEl.textContent = `⏳${leftSec}с`;
+        hudPaceEl.style.color = "#fbbf24";
+      } else {
+        hudPaceEl.textContent = "✓";
+        hudPaceEl.style.color = "#34d399";
+      }
     }
 
     for (const key of MODES) {
@@ -2449,7 +2748,9 @@ window.__eyeReportUrl = "";
       }
 
       lastFen = state.fen;
+      EYE.fenSince = performance.now();
       EYE.status = "analysing";
+      renderPeekDot();
       renderHud();
       Engine.analyse(state.fen);
     }
@@ -2464,11 +2765,9 @@ window.__eyeReportUrl = "";
   function toggleHud() {
     EYE.hidden = !EYE.hidden;
     log("hud", EYE.hidden ? "hidden" : "shown");
+    renderPeekDot();
     if (EYE.hidden) {
-      const el = document.getElementById("__eye_layer");
-      if (el) el.replaceChildren();
-      if (badgeEl) badgeEl.style.display = "none";
-      if (hudEl) hudEl.style.display = "none";
+      hideOverlayNow();
     } else {
       badge();
       drawArrows();
@@ -2512,6 +2811,9 @@ window.__eyeReportUrl = "";
       } else if (key === "m") {
         event.preventDefault();
         cycleMode();
+      } else if (key === "p") {
+        event.preventDefault();
+        togglePeekOnly();
       } else if (key === "1") {
         event.preventDefault();
         setMode("win");
@@ -2528,6 +2830,7 @@ window.__eyeReportUrl = "";
   function boot() {
     log("boot", EYE.version);
     installHudToggle();
+    installPeekButton();
     Engine.boot();
     tick();
     badge();
@@ -2552,6 +2855,8 @@ window.__eyeReportUrl = "";
     rankMoves,
     selectMoves,
     isObviousCapture,
+    humanNaturalness,
+    computeThinkMs,
     cpOf,
     drawArrows,
     setMode,
@@ -2559,6 +2864,11 @@ window.__eyeReportUrl = "";
     cycleMode,
     toggleHud,
     toggleMirror,
+    setPeeking,
+    togglePeekOnly,
+    armPeek: () => {
+      peekArmed = true;
+    },
   };
 
   if (document.readyState === "loading") {
