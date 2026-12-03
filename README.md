@@ -33,15 +33,15 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
 - Finds the board (canvas or DOM) and reads the position from React state or from the squares.
 - Boots Stockfish in a blob worker (two-pass deep + wide search, ~0.4–1 s).
 - Supports **3 live modes** from the floating pill bar:
-  - **Выигрыш (`win`)**: deep top moves (`#1` best, `#2` good) + clear contrast on bad/awful moves.
-  - **Легит (`legit`, default)**: plays like a human, not like an engine. Tapping **Легит**
+  - **Выигрыш (`win`)**: deep top moves (`#1` best, `#2` good) with slight natural variation among near-equal winning moves and clear contrast on bad/awful moves.
+  - **Легит (`legit`, default)**: plays like a human, not like an engine, while still always suggesting obvious captures/recaptures (`isObviousCapture`) and mates-in-1. Tapping **Легит**
     again cycles **75% → 83% → 90%**. The number is how often the engine move survives:
     - `75%` — slips up to ~1.5 pawns, one move in four.
     - `83%` — slips up to ~0.8 pawn, one move in six.
     - `90%` — slips up to ~0.3 pawn, one move in ten.
     The three levels always stay ordered: the same position gives the same roll, and the
     dial only moves the target, so 75% can never come out stronger than 90%.
-  - **Проигр. (`lose`)**: wide scan across legal moves to suggest graded losing options from subtle inaccuracies to a natural-looking blunder or fastest throw.
+  - **Проигр. (`lose`)**: wide scan across legal moves to suggest gradual, natural-looking losing slips (without dumping pieces all at once), alongside a heavy blunder and worst line for reference.
 - Smooth curved SVG arrows for knight moves and overlapping corridors, gentle gradients with a crisp dark rim, and collision-free eval pills.
 
 ## Controls & Gestures
