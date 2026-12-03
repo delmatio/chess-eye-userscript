@@ -1,10 +1,11 @@
 # Chess Eye — userscript
 
-Stockfish 10 running inside the page, four ranked arrows over the board on taketaketake.com. Nothing leaves the device.
+Stockfish 19 Lite WASM (with automatic Stockfish 10 asm.js fallback) running inside the page, four ranked arrows over the board on taketaketake.com. Nothing leaves the device.
 
 - `chess-eye.user.js` — the userscript (board reader, arrow renderer, engine client)
 - `eye.user.js` — same file at the old path, kept so earlier installs keep updating
-- `engine.js` — Stockfish 10 asm.js worker, loaded by URL at runtime
+- `engine19.js` / `engine19.wasm` — Stockfish 19 Lite single-threaded WASM worker (~1.85 MB)
+- `engine.js` — Stockfish 10 asm.js fallback worker, loaded if WASM is unavailable
 
 ## Install on iPhone
 
