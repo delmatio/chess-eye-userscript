@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.1.3
+// @version      2.1.4
 // @description  Reads the board, runs Stockfish, draws smooth curved move arrows with Win / Legit / Lose modes
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -870,8 +870,73 @@ window.__eyeReportUrl = "";
     return out;
   }
 
-  // Win mode: deep top-2 lines + genuine bad/awful contrast from the wide pass.
-  function selectWinMoves(ordered) {
+  const PIECE_VALUE = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 100 };
+
+  function squareIndex(sq) {
+    if (typeof sq !== "string" || sq.length < 2) return -1;
+    const file = FILES.indexOf(sq[0]);
+    const rank = Number(sq[1]) - 1;
+    if (file < 0 || rank < 0 || rank > 7 || !Number.isInteger(rank)) return -1;
+    return rank * 8 + file;
+  }
+
+  function parseFenBoard(fen) {
+    if (typeof fen !== "string") return null;
+    const parts = fen.trim().split(/\s+/);
+    const ranks = (parts[0] || "").split("/");
+    if (ranks.length !== 8) return null;
+
+    const board = new Array(64).fill(null);
+    for (let r = 0; r < 8; r++) {
+      const fenRank = 7 - r;
+      let file = 0;
+      for (const ch of ranks[r]) {
+        if (ch >= "1" && ch <= "8") {
+          file += Number(ch);
+        } else {
+          if (file >= 8) return null;
+          board[fenRank * 8 + file] = ch;
+          file++;
+        }
+      }
+      if (file !== 8) return null;
+    }
+
+    const epStr = parts[3];
+    const epIdx = typeof epStr === "string" && /^[a-h][36]$/.test(epStr) ? squareIndex(epStr) : -1;
+    return { board, epSquare: epIdx >= 0 ? epIdx : null };
+  }
+
+  function isObviousCapture(move, byValue, fen) {
+    if (!move || !/^[a-h][1-8][a-h][1-8]/.test(move.uci)) return false;
+    const parsed = parseFenBoard(fen);
+    if (!parsed) return false;
+
+    const fromIdx = squareIndex(move.uci.slice(0, 2));
+    const toIdx = squareIndex(move.uci.slice(2, 4));
+    if (fromIdx < 0 || toIdx < 0) return false;
+
+    const mover = parsed.board[fromIdx];
+    if (!mover) return false;
+    const target = parsed.board[toIdx];
+    const isEp = mover.toLowerCase() === "p" && parsed.epSquare === toIdx && !target;
+    const isEnemyTarget = Boolean(target) && (mover === mover.toUpperCase()) !== (target === target.toUpperCase());
+    if (!isEnemyTarget && !isEp) return false;
+
+    const secondGap = byValue.length > 1 ? cpOf(move) - cpOf(byValue[1]) : 999;
+    const moverVal = PIECE_VALUE[mover.toLowerCase()] || 1;
+    const targetVal = target ? PIECE_VALUE[target.toLowerCase()] || 1 : 1;
+
+    if (secondGap >= 75) return true;
+    if (targetVal >= moverVal && secondGap >= 30) return true;
+    if (targetVal >= 5 && secondGap >= 15) return true;
+    return false;
+  }
+
+  // Win mode: smooth human-friendly winning (allows slight natural variation
+  // among near-equal top lines while never dropping an advantage), plus
+  // deep top-2 lines and contrasting bad/awful moves.
+  function selectWinMoves(ordered, fen) {
     if (!ordered.length) return [];
     const byValue = sortByStrength(ordered);
     const out = [];
@@ -886,12 +951,32 @@ window.__eyeReportUrl = "";
 
     const best = byValue[0];
     const good = byValue[1];
-    add(best, "best", true);
-    if (good) add(good, "good", false);
+    let pickedMove = best;
+    if (byValue.length > 1 && !(best.kind === "mate" && best.mate > 0) && !isObviousCapture(best, byValue, fen)) {
+      const bestCp = cpOf(best);
+      const band = bestCp >= 250 ? 55 : 22;
+      const winCands = byValue
+        .slice(0, 3)
+        .filter((m) => bestCp - cpOf(m) <= band && !(m.kind === "mate" && m.mate < 0));
+      if (winCands.length >= 2) {
+        const fenKey = String(fen || "").trim().split(/\s+/).slice(0, 4).join(" ");
+        const roll = hash01(`win|${fenKey}|${sessionSalt}`);
+        if (roll >= 0.6) {
+          const idx = Math.min(
+            1 + Math.floor(((roll - 0.6) / 0.4) * (winCands.length - 1)),
+            winCands.length - 1
+          );
+          pickedMove = winCands[idx];
+        }
+      }
+    }
+
+    add(best, "best", best.uci === pickedMove.uci);
+    if (good) add(good, "good", good.uci === pickedMove.uci);
 
     if (byValue.length <= 4) {
       for (let i = 2; i < byValue.length; i++) {
-        add(byValue[i], i === 2 ? "bad" : "awful", false);
+        add(byValue[i], i === 2 ? "bad" : "awful", byValue[i].uci === pickedMove.uci);
       }
       return sortDescCp(out);
     }
@@ -903,23 +988,23 @@ window.__eyeReportUrl = "";
     const bad =
       closestUnused(pool, refCp - 115, used, refCp) ||
       pool[Math.min(Math.floor(pool.length * 0.55), pool.length - 1)];
-    add(bad, "bad", false);
+    add(bad, "bad", bad ? bad.uci === pickedMove.uci : false);
 
     const awfulCap = bad ? cpOf(bad) : refCp;
     const awful =
       closestUnused(pool, refCp - 300, used, awfulCap) ||
       pool[pool.length - 1];
-    add(awful, "awful", false);
+    add(awful, "awful", awful ? awful.uci === pickedMove.uci : false);
 
     for (const m of pool) {
       if (out.length >= 4) break;
-      add(m, out.length === 2 ? "bad" : "awful", false);
+      add(m, out.length === 2 ? "bad" : "awful", m.uci === pickedMove.uci);
     }
     return sortDescCp(out);
   }
 
   // Legit mode: human-like rank + centipawn-loss profile that avoids 100%
-  // engine-top tells, while spotting obvious recaptures and mates-in-1.
+  // engine-top tells, while spotting obvious captures, recaptures and mates-in-1.
   function selectLegitMoves(ordered, fen, level) {
     if (!ordered.length) return [];
     const byValue = sortByStrength(ordered);
@@ -942,8 +1027,10 @@ window.__eyeReportUrl = "";
 
     let chosen = null;
 
-    // Humans spot mate-in-1 and glaring recaptures/free pieces almost always.
+    // Humans spot mate-in-1 and glaring captures/recaptures almost always.
     if (best.kind === "mate" && best.mate === 1) {
+      chosen = best;
+    } else if (isObviousCapture(best, byValue, fen)) {
       chosen = best;
     } else if (secondGap >= 200 || (best.kind === "mate" && best.mate > 0 && best.mate <= 3)) {
       chosen = roll < preset.strength || secondGap > 350 ? best : byValue[1];
@@ -995,13 +1082,13 @@ window.__eyeReportUrl = "";
     return sortDescCp(out);
   }
 
-  // Lose mode: graded losing options from subtle inaccuracies to fast throws,
-  // highlighting a natural-looking human blunder (~1.3-3.8 pawns drop).
-  function selectLoseMoves(ordered) {
+  // Lose mode: gradual, natural-looking losing without dumping pieces all at
+  // once; still exposes heavier mistakes and the worst move for reference.
+  function selectLoseMoves(ordered, fen) {
     if (!ordered.length) return [];
     const byValue = ordered.slice().sort((a, b) => cpOf(b) - cpOf(a));
     if (byValue.length <= 4) {
-      const pickIdx = Math.max(0, byValue.length - 2);
+      const pickIdx = byValue.length > 1 ? 1 : 0;
       return byValue.map((m, i) =>
         cloneMove(m, i === pickIdx ? "throw" : i === byValue.length - 1 ? "worst" : "mild", i === pickIdx)
       );
@@ -1018,28 +1105,36 @@ window.__eyeReportUrl = "";
       return true;
     };
 
-    // Natural human blunder: prefer a -1.4..-3.8 pawn blunder over instant -M1.
-    const nonInstantMate = nonBest.filter((m) => !(m.kind === "mate" && m.mate < 0 && m.mate >= -2));
-    const throwPool = nonInstantMate.length ? nonInstantMate : nonBest;
-    const natural =
-      closestUnused(throwPool, bestCp - 230, used) ||
-      throwPool[Math.min(Math.floor(throwPool.length * 0.65), throwPool.length - 1)];
+    const fenKey = String(fen || "").trim().split(/\s+/).slice(0, 4).join(" ");
+    const roll = hash01(`lose|${fenKey}|${sessionSalt}`);
+
+    const noQuickMate = nonBest.filter((m) => !(m.kind === "mate" && m.mate < 0 && m.mate >= -3));
+    const gradualPool = noQuickMate.filter((m) => bestCp - cpOf(m) <= 220);
+    const pickPool = gradualPool.length ? gradualPool : noQuickMate.length ? noQuickMate : nonBest;
+
+    let targetDrop;
+    if (bestCp >= 180) targetDrop = 70 + Math.round(roll * 75);
+    else if (bestCp >= -150) targetDrop = 45 + Math.round(roll * 65);
+    else targetDrop = 25 + Math.round(roll * 60);
+
+    const natural = closestUnused(pickPool, bestCp - targetDrop, used) || pickPool[0];
     add(natural, "throw", true);
 
     const mild =
-      closestUnused(nonBest, bestCp - 85, used) ||
-      nonBest[Math.min(Math.floor(nonBest.length * 0.3), nonBest.length - 1)];
+      closestUnused(nonBest, bestCp - 35, used) ||
+      nonBest[Math.min(Math.floor(nonBest.length * 0.2), nonBest.length - 1)];
     add(mild, "mild", false);
 
+    const heavySource = noQuickMate.length ? noQuickMate : nonBest;
     const heavy =
-      closestUnused(nonBest, bestCp - 520, used) ||
-      nonBest[Math.min(Math.floor(nonBest.length * 0.85), nonBest.length - 1)];
+      closestUnused(heavySource, bestCp - 185, used) ||
+      heavySource[Math.min(Math.floor(heavySource.length * 0.75), heavySource.length - 1)];
     add(heavy, "heavy", false);
 
     const worst = nonBest[nonBest.length - 1];
     add(worst, "worst", false);
 
-    for (let i = nonBest.length - 1; i >= 0 && out.length < 4; i--) {
+    for (let i = 0; i < nonBest.length && out.length < 4; i++) {
       add(nonBest[i], "heavy", false);
     }
     return sortDescCp(out);
@@ -1047,9 +1142,9 @@ window.__eyeReportUrl = "";
 
   function selectMoves(ordered, mode, fen, legitLevel) {
     if (!ordered || !ordered.length) return [];
-    if (mode === "lose") return selectLoseMoves(ordered);
+    if (mode === "lose") return selectLoseMoves(ordered, fen);
     if (mode === "legit") return selectLegitMoves(ordered, fen, legitLevel);
-    return selectWinMoves(ordered);
+    return selectWinMoves(ordered, fen);
   }
 
   function searchPlanFor(mode) {
@@ -2284,6 +2379,7 @@ window.__eyeReportUrl = "";
     scanOnce,
     rankMoves,
     selectMoves,
+    isObviousCapture,
     cpOf,
     drawArrows,
     setMode,
