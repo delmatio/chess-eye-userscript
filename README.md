@@ -35,7 +35,7 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
 - Boots Stockfish in a blob worker (two-pass deep + wide search, ~0.4–1 s).
 - Supports **3 live modes** from the floating pill bar:
   - **Выигрыш (`win`)**: deep top moves (`#1` best, `#2` good) with slight natural variation among near-equal winning moves and clear contrast on bad/awful moves.
-  - **Легит (`legit`, default)**: plays like a human, not like an engine, while still always suggesting obvious captures/recaptures (`isObviousCapture`) and mates-in-1. Tapping **Легит**
+  - **Легит (`legit`, default)**: plays like a human, not like an engine — prefers natural moves (castling, development), keeps critical defensive saves, shows a human think-time pacing cue (`⏳` / `✓`), and always suggests obvious captures/recaptures and mates-in-1. Tapping **Легит**
     again cycles **75% → 83% → 90%**. The number is how often the engine move survives:
     - `75%` — slips up to ~1.5 pawns, one move in four.
     - `83%` — slips up to ~0.8 pawn, one move in six.
@@ -43,17 +43,19 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
     The three levels always stay ordered: the same position gives the same roll, and the
     dial only moves the target, so 75% can never come out stronger than 90%.
   - **Проигр. (`lose`)**: wide scan across legal moves to suggest gradual, natural-looking losing slips (without dumping pieces all at once), alongside a heavy blunder and worst line for reference.
+- **Stealth Hold-to-Peek**: positions still analyse continuously in the background, while arrows and the HUD stay completely hidden until you press and hold the invisible corner button (bottom-left `38×38` zone with a faint 3px ready speck). Release and everything disappears in `0 ms`.
 - Smooth curved SVG arrows for knight moves and overlapping corridors, gentle gradients with a crisp dark rim, and collision-free eval pills.
 
 ## Controls & Gestures
 
 | Gesture / Control | Action |
 | --- | --- |
-| Floating pill bar | Switch **Выигрыш / Легит / Проигр.**, cycle Legit `%`, flip mirror (`⟲`), hide (`×`), or drag anywhere |
-| 3 fingers, triple tap | hide / show the whole HUD and arrows |
+| Bottom-left corner (hold) | Hold to peek arrows + HUD; release to hide immediately |
+| Floating pill bar | Switch **Выигрыш / Легит / Проигр.**, cycle Legit `%`, pacing cue (`⏳`/`✓`), pin/hold (`🔒`/`📌`), mirror (`↻`), hide (`✕`), or drag anywhere |
+| 3 fingers, triple tap | hide / show everything (including the corner speck) |
 | 4 fingers, single tap | flip the arrow mirror by hand |
 
-Desktop: `Ctrl+Shift+H` HUD, `Ctrl+Shift+F` mirror, `Ctrl+Shift+M` cycle mode, `Ctrl+Shift+1/2/3` direct mode.
+Desktop: hold `` ` `` (`Ё`) to peek, `Ctrl+Shift+P` toggle hold/pin, `Ctrl+Shift+H` HUD, `Ctrl+Shift+F` mirror, `Ctrl+Shift+M` cycle mode, `Ctrl+Shift+1/2/3` direct mode.
 
 ## Notes
 
