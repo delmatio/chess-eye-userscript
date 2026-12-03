@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.1.4
-// @description  Reads the board, runs Stockfish, draws smooth curved move arrows with Win / Legit / Lose modes
+// @version      2.2.0
+// @description  Reads the board, runs Stockfish 19 WASM (fallback SF10), draws smooth curved move arrows with Win / Legit / Lose modes
 // @author       killywilliy
 // @match        https://taketaketake.com/*
 // @match        https://*.taketaketake.com/*
@@ -13,6 +13,8 @@
 // @noframes
 // ==/UserScript==
 
+window.__eyeEngine19Url = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscript@main/engine19.js";
+window.__eyeEngine19WasmUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscript@main/engine19.wasm";
 window.__eyeEngineUrl = "https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscript@main/engine.js";
 window.__eyeReportUrl = "";
 
@@ -55,27 +57,36 @@ window.__eyeReportUrl = "";
   const MODES = ["win", "legit", "lose"];
   const LEGIT_LEVELS = ["soft", "medium", "strong"];
   // strength: how often the engine move is played when the position is sharp.
-  // slack: how far from the best move the human slip may drift, 0..1.
-  // slack = (1 - strength) / (1 - 0.75), so the three levels stay ordered.
+  // minDrift..maxDrift: distinct centipawn drift bands so 75% / 83% / 90%
+  // always stay ordered and pick visibly different moves when switched.
   const LEGIT_PRESETS = {
     soft: {
       label: "75%",
       strength: 0.75,
-      slack: 1,
-      maxLoss: 170,
-      openingMaxLoss: 85,
+      minDrift: 55,
+      maxDrift: 165,
+      openMin: 30,
+      openMax: 90,
+      maxLoss: 175,
+      openingMaxLoss: 95,
     },
     medium: {
       label: "83%",
       strength: 0.83,
-      slack: 0.68,
+      minDrift: 20,
+      maxDrift: 95,
+      openMin: 12,
+      openMax: 52,
       maxLoss: 115,
-      openingMaxLoss: 55,
+      openingMaxLoss: 60,
     },
     strong: {
       label: "90%",
       strength: 0.9,
-      slack: 0.4,
+      minDrift: 0,
+      maxDrift: 38,
+      openMin: 0,
+      openMax: 22,
       maxLoss: 70,
       openingMaxLoss: 35,
     },
@@ -131,6 +142,7 @@ window.__eyeReportUrl = "";
     picked: null,
     moves: [],
     best: null,
+    engine: null,
     status: "boot",
     source: null,
     board: null,
@@ -255,7 +267,7 @@ window.__eyeReportUrl = "";
     }
     badgeEl.style.display = "block";
     const lines = [
-      `eye ${EYE.status} [${EYE.mode}${EYE.mode === "legit" ? ":" + EYE.legitLevel : ""}]`,
+      `eye ${EYE.status}${EYE.engine ? " " + EYE.engine : ""} [${EYE.mode}${EYE.mode === "legit" ? ":" + EYE.legitLevel : ""}]`,
       EYE.source ? `src ${EYE.source}` : "",
       EYE.fen ? EYE.fen.split(" ").slice(0, 5).join(" ") : "",
       EYE.fen ? `turn=${EYE.fen.split(" ")[1]} flip=${EYE.flipped}${EYE.flipOverride === null ? "" : " (manual)"} orient=${EYE.orientation || "?"}` : "",
@@ -1026,6 +1038,7 @@ window.__eyeReportUrl = "";
     const roll = hash01(`${fenKey}|${sessionSalt}`);
 
     let chosen = null;
+    let altOffset = 55;
 
     // Humans spot mate-in-1 and glaring captures/recaptures almost always.
     if (best.kind === "mate" && best.mate === 1) {
@@ -1035,15 +1048,19 @@ window.__eyeReportUrl = "";
     } else if (secondGap >= 200 || (best.kind === "mate" && best.mate > 0 && best.mate <= 3)) {
       chosen = roll < preset.strength || secondGap > 350 ? best : byValue[1];
     } else {
+      const scale = bestCp <= -200 ? 0.7 : bestCp >= 400 ? 1.15 : 1;
       const baseCap = isOpening ? preset.openingMaxLoss : preset.maxLoss;
-      const lossCap = Math.round(baseCap * (bestCp <= -200 ? 0.7 : bestCp >= 400 ? 1.15 : 1));
+      const lossCap = Math.round(baseCap * scale);
       const eligible = pool.filter((m) => bestCp - cpOf(m) <= lossCap);
       const cand = eligible.length ? eligible : [pool[0]];
 
-      // How far this level is willing to drift, in centipawns. Same roll, so
-      // the three levels land on three different moves whenever the pool has
-      // room between them.
-      const drift = lossCap * preset.slack * (0.12 + 0.88 * roll);
+      // Distinct centipawn drift band per preset so switching 75% / 83% / 90%
+      // visibly updates the chosen arrow whenever candidates exist.
+      const lo = (isOpening ? preset.openMin : preset.minDrift) * scale;
+      const hi = (isOpening ? preset.openMax : preset.maxDrift) * scale;
+      const drift = lo + (hi - lo) * roll;
+      altOffset = Math.max(45, Math.round(drift + 35));
+
       let bestDiff = Infinity;
       for (const m of cand) {
         const diff = Math.abs(bestCp - cpOf(m) - drift);
@@ -1068,7 +1085,7 @@ window.__eyeReportUrl = "";
     if (best.uci !== chosen.uci) add(best, "ref", false);
     else if (byValue[1]) add(byValue[1], "ref", false);
 
-    add(closestUnused(byValue, bestCp - 55, used), "alt", false);
+    add(closestUnused(byValue, bestCp - altOffset, used), "alt", false);
     add(
       closestUnused(byValue, bestCp - 200, used) || byValue[byValue.length - 1],
       "warn",
@@ -1148,6 +1165,21 @@ window.__eyeReportUrl = "";
   }
 
   function searchPlanFor(mode) {
+    if (EYE.engine === "sf19") {
+      if (mode === "lose") {
+        return [{ mpv: 45, depth: 8, movetime: 750, clear: true }];
+      }
+      if (mode === "legit") {
+        return [
+          { mpv: 14, depth: 9, movetime: 360, clear: true },
+          { mpv: 6, depth: 12, movetime: 580, clear: false },
+        ];
+      }
+      return [
+        { mpv: 28, depth: 8, movetime: 320, clear: true },
+        { mpv: 4, depth: 14, movetime: 680, clear: false },
+      ];
+    }
     if (mode === "lose") {
       return [{ mpv: 45, depth: 7, movetime: 750, clear: true }];
     }
@@ -1163,6 +1195,24 @@ window.__eyeReportUrl = "";
     ];
   }
 
+  async function fetchFirst(urls, asBuffer) {
+    let lastErr = null;
+    for (const url of urls) {
+      if (!url) continue;
+      try {
+        const res = await fetch(url, { cache: "force-cache" });
+        if (!res.ok) {
+          lastErr = new Error(`HTTP ${res.status}`);
+          continue;
+        }
+        return asBuffer ? await res.arrayBuffer() : await res.text();
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error("no url");
+  }
+
   const Engine = {
     worker: null,
     depth: 0,
@@ -1173,13 +1223,111 @@ window.__eyeReportUrl = "";
     pendingJob: null,
     lastAnalysis: { fen: null, mode: null, list: [] },
     queued: null,
+    ready: false,
+    fallbackDone: false,
+    bootTimer: 0,
+    blobUrls: [],
 
     async boot() {
+      if (window.__eyeEngineSrc) {
+        await this.bootSf10();
+        return;
+      }
+      if (typeof WebAssembly === "object" && (window.__eyeEngine19Url || window.__eyeEngine19WasmUrl)) {
+        try {
+          await this.bootSf19();
+          return;
+        } catch (err) {
+          log("sf19 boot failed", String(err));
+        }
+      }
+      await this.bootSf10();
+    },
+
+    async bootSf19() {
+      const [jsSource, wasmBuf] = await Promise.all([
+        fetchFirst([
+          window.__eyeEngine19Url,
+          "https://unpkg.com/stockfish@19.0.1/bin/stockfish-19-lite-single.js",
+        ], false),
+        fetchFirst([
+          window.__eyeEngine19WasmUrl,
+          "https://unpkg.com/stockfish@19.0.1/bin/stockfish-19-lite-single.wasm",
+        ], true),
+      ]);
+
+      const u8 = new Uint8Array(wasmBuf);
+      if (u8.length < 100000 || u8[0] !== 0 || u8[1] !== 0x61 || u8[2] !== 0x73 || u8[3] !== 0x6d) {
+        throw new Error("invalid wasm payload");
+      }
+
+      const wasmBlobUrl = URL.createObjectURL(new Blob([wasmBuf], { type: "application/wasm" }));
+      this.blobUrls.push(wasmBlobUrl);
+
+      // Do not assign `onmessage` here: stockfish-19-lite-single.js uses
+      // `onmessage || (onmessage = ...)` to attach its UCI listener.
+      // Stockfish 19 worker only ever fetches its .wasm binary, so route all
+      // worker fetch() calls to our validated wasm Blob URL and also pass it
+      // via the hash fragment so Stockfish never builds a malformed path.
+      const shim = [
+        `var __eyeWasmBlob=${JSON.stringify(wasmBlobUrl)};`,
+        "var __eyeOrigFetch=self.fetch.bind(self);",
+        "self.fetch=function(u,o){return __eyeOrigFetch(__eyeWasmBlob,o);};",
+        "if(typeof WebAssembly==='object'){WebAssembly.instantiateStreaming=function(r,imp){return Promise.resolve(r).then(function(resp){return resp.arrayBuffer();}).then(function(buf){return WebAssembly.instantiate(buf,imp);});};}",
+        "self.addEventListener('error',function(e){try{postMessage('__eye_wasm_err:'+(e&&e.message||e));}catch(_){}});",
+        "self.addEventListener('unhandledrejection',function(e){try{postMessage('__eye_wasm_err:'+(e&&e.reason||e));}catch(_){}});",
+        "",
+      ].join("\n");
+
+      const workerUrl = URL.createObjectURL(new Blob([shim + jsSource], { type: "text/javascript" }));
+      this.blobUrls.push(workerUrl);
+
+      EYE.engine = "sf19";
+      this.ready = false;
+      this.worker = new Worker(workerUrl + "#" + encodeURIComponent(wasmBlobUrl));
+      this.worker.onmessage = (event) => this.onLine(String(event.data));
+      this.worker.onerror = (err) => this.fallbackToSf10("worker error: " + ((err && err.message) || err));
+      clearTimeout(this.bootTimer);
+      this.bootTimer = setTimeout(() => {
+        if (!this.ready && EYE.engine === "sf19") this.fallbackToSf10("sf19 timeout");
+      }, 6000);
+      this.worker.postMessage("uci");
+      log("sf19 booting", jsSource.length, u8.length);
+    },
+
+    fallbackToSf10(reason) {
+      if (this.fallbackDone) return;
+      this.fallbackDone = true;
+      clearTimeout(this.bootTimer);
+      this.bootTimer = 0;
+      log("sf19 fallback", reason);
+      try {
+        if (this.worker && typeof this.worker.terminate === "function") this.worker.terminate();
+      } catch (_) {
+        /* ignore */
+      }
+      for (const u of this.blobUrls.splice(0)) {
+        try {
+          URL.revokeObjectURL(u);
+        } catch (_) {
+          /* ignore */
+        }
+      }
+      this.worker = null;
+      this.ready = false;
+      this.searching = false;
+      this.stopSent = false;
+      this.activeJob = null;
+      this.pendingJob = null;
+      this.queued = this.queued || EYE.fen;
+      this.bootSf10();
+    },
+
+    async bootSf10() {
       let source = window.__eyeEngineSrc;
       if (!source && window.__eyeEngineUrl) {
         try {
-          const response = await fetch(window.__eyeEngineUrl, { cache: "force-cache" });
-          source = await response.text();
+          source = await fetchFirst([window.__eyeEngineUrl], false);
         } catch (error) {
           log("engine fetch failed", String(error));
           return;
@@ -1190,12 +1338,15 @@ window.__eyeReportUrl = "";
         return;
       }
       const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+      this.blobUrls.push(url);
+      EYE.engine = "sf10";
+      this.ready = true;
       this.worker = new Worker(url);
       this.worker.onmessage = (event) => this.onLine(String(event.data));
       this.worker.postMessage("uci");
       this.worker.postMessage("setoption name MultiPV value 6");
       this.worker.postMessage("setoption name Hash value 16");
-      log("engine started", source.length);
+      log("engine started sf10", source.length);
       if (this.queued) {
         const fen = this.queued;
         this.queued = null;
@@ -1204,9 +1355,29 @@ window.__eyeReportUrl = "";
     },
 
     onLine(line) {
+      if (line.startsWith("__eye_wasm_err:")) {
+        if (EYE.engine === "sf19" && !this.ready) this.fallbackToSf10(line);
+        return;
+      }
       if (line === "__eye_ready") {
         this.worker.postMessage("uci");
         this.worker.postMessage("setoption name MultiPV value 6");
+        return;
+      }
+      if (line === "uciok") {
+        clearTimeout(this.bootTimer);
+        this.bootTimer = 0;
+        if (!this.ready) {
+          this.ready = true;
+          this.worker.postMessage("setoption name MultiPV value 6");
+          this.worker.postMessage("setoption name Hash value " + (EYE.engine === "sf19" ? "32" : "16"));
+          log("engine ready", EYE.engine);
+          if (this.queued) {
+            const fen = this.queued;
+            this.queued = null;
+            this.analyse(fen, true);
+          }
+        }
         return;
       }
       if (line.startsWith("info") && line.includes(" pv ")) {
@@ -1338,7 +1509,7 @@ window.__eyeReportUrl = "";
     },
 
     analyse(fen, force) {
-      if (!this.worker) {
+      if (!this.worker || !this.ready) {
         this.queued = fen;
         return;
       }
@@ -1933,6 +2104,7 @@ window.__eyeReportUrl = "";
     EYE.legitLevel = nextLevel;
     saveCfg();
     renderHud();
+    log("legit", nextLevel);
     if (EYE.mode === "legit") {
       toast(`Легит: ${LEGIT_PRESETS[nextLevel].label}`);
       Engine.reselect();
@@ -2078,7 +2250,7 @@ window.__eyeReportUrl = "";
         if (!drag) return;
         const dx = e.clientX - drag.sx;
         const dy = e.clientY - drag.sy;
-        if (!hudEl.__dragMoved && Math.hypot(dx, dy) < 6) return;
+        if (!hudEl.__dragMoved && Math.hypot(dx, dy) < 10) return;
         hudEl.__dragMoved = true;
         EYE.hudPos = { left: drag.bx + dx, top: drag.by + dy };
         applyHudPosition();
