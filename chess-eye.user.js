@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.3.1
+// @version      2.4.0
 // @description  Reads the board, runs Stockfish 19 WASM (fallback SF10), draws smooth curved move arrows with Win / Legit / Lose modes
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -144,6 +144,7 @@ window.__eyeReportUrl = "";
     peeking: false,
     thinkMs: 0,
     fenSince: 0,
+    legitAcc: null,
     picked: null,
     moves: [],
     best: null,
@@ -158,6 +159,13 @@ window.__eyeReportUrl = "";
   });
 
   let peekArmed = false;
+  let legitStats = { moves: 0, totalLossCp: 0, lastFen: "" };
+
+  function estimatedLegitAccuracy() {
+    if (legitStats.moves < 2) return null;
+    const avgCpl = legitStats.totalLossCp / legitStats.moves;
+    return Math.round(Math.max(55, Math.min(99, 103.1668 * Math.exp(-0.04354 * avgCpl) - 3.1669)));
+  }
 
   function isOverlayShown() {
     if (EYE.hidden) return false;
@@ -933,6 +941,28 @@ window.__eyeReportUrl = "";
     return { board, epSquare: epIdx >= 0 ? epIdx : null };
   }
 
+  function countPieces(parsed) {
+    if (!parsed || !parsed.board) return 30;
+    let count = 0;
+    for (let i = 0; i < 64; i++) {
+      const ch = parsed.board[i];
+      if (ch && ch.toLowerCase() !== "k") count++;
+    }
+    return count;
+  }
+
+  function isAttackedByEnemyPawn(board, sqIdx, isWhiteMover) {
+    if (!board || sqIdx < 0 || sqIdx >= 64) return false;
+    const toFile = sqIdx % 8;
+    const toRank = Math.floor(sqIdx / 8);
+    const atkRank = isWhiteMover ? toRank + 1 : toRank - 1;
+    if (atkRank < 0 || atkRank > 7) return false;
+    const enemyPawn = isWhiteMover ? "p" : "P";
+    if (toFile > 0 && board[atkRank * 8 + (toFile - 1)] === enemyPawn) return true;
+    if (toFile < 7 && board[atkRank * 8 + (toFile + 1)] === enemyPawn) return true;
+    return false;
+  }
+
   function isObviousCapture(move, byValue, fen) {
     if (!move || !/^[a-h][1-8][a-h][1-8]/.test(move.uci)) return false;
     const parsed = parseFenBoard(fen);
@@ -994,7 +1024,13 @@ window.__eyeReportUrl = "";
     if ((toFile === 3 || toFile === 4) && (toRank === 3 || toRank === 4)) nat += 4;
     if (move.uci.length >= 5 && move.uci[4] !== "q") nat -= 12;
 
-    return Math.max(-12, Math.min(14, nat));
+    const moverVal = PIECE_VALUE[role] || 1;
+    const targetVal = target ? PIECE_VALUE[target.toLowerCase()] || 1 : 0;
+    if (role !== "p" && role !== "k" && moverVal >= 3 && targetVal < moverVal && isAttackedByEnemyPawn(parsed.board, toIdx, isWhite)) {
+      nat -= 14;
+    }
+
+    return Math.max(-18, Math.min(14, nat));
   }
 
   function computeThinkMs(list, fen) {
@@ -1115,15 +1151,19 @@ window.__eyeReportUrl = "";
     let chosen = null;
     let altOffset = 55;
 
-    // Humans spot mate-in-1, glaring captures, and critical defensive saves almost always.
+    // Humans spot mate-in-1, glaring captures, queen promotions, and critical defensive saves almost always.
     if (best.kind === "mate" && best.mate === 1) {
       chosen = best;
     } else if (isObviousCapture(best, byValue, fen)) {
       chosen = best;
+    } else if (best.uci.length >= 5 && best.uci[4] === "q" && secondGap >= 120) {
+      chosen = best;
     } else if (secondGap >= 200 || criticalSave || (best.kind === "mate" && best.mate > 0 && best.mate <= 3)) {
       chosen = roll < preset.strength || secondGap > 350 ? best : byValue[1];
     } else {
-      const scale = bestCp <= -200 ? 0.7 : bestCp >= 400 ? 1.15 : 1;
+      const pieceCount = parsed ? countPieces(parsed) : 30;
+      const endgameScale = pieceCount <= 8 ? 0.62 : pieceCount <= 12 ? 0.82 : 1;
+      const scale = (bestCp <= -200 ? 0.7 : bestCp >= 400 ? 1.15 : 1) * endgameScale;
       const baseCap = isOpening ? preset.openingMaxLoss : preset.maxLoss;
       const lossCap = Math.round(baseCap * scale);
       const eligible = pool.filter((m) => bestCp - cpOf(m) <= lossCap);
@@ -1556,10 +1596,18 @@ window.__eyeReportUrl = "";
       if (!selected.length) return;
 
       const picked = selected.find((m) => m.picked) || selected[0];
+      const curFen = fen || EYE.fen;
+      if (EYE.mode === "legit" && picked && sorted[0] && curFen && curFen !== legitStats.lastFen) {
+        const loss = Math.max(0, Math.min(350, cpOf(sorted[0]) - cpOf(picked)));
+        legitStats.lastFen = curFen;
+        legitStats.moves++;
+        legitStats.totalLossCp += loss;
+      }
+      EYE.legitAcc = estimatedLegitAccuracy();
       EYE.moves = selected;
       EYE.best = sorted[0] ? sorted[0].uci : selected[0].uci;
       EYE.picked = picked ? picked.uci : null;
-      EYE.thinkMs = computeThinkMs(list, fen || EYE.fen);
+      EYE.thinkMs = computeThinkMs(list, curFen);
       EYE.status = "ready";
       renderPeekDot();
       drawArrows();
@@ -2012,6 +2060,20 @@ window.__eyeReportUrl = "";
 
       const g = document.createElementNS(ns, "g");
 
+      if (isPrimary) {
+        const originRing = document.createElementNS(ns, "circle");
+        originRing.setAttribute("cx", plan.from.x.toFixed(1));
+        originRing.setAttribute("cy", plan.from.y.toFixed(1));
+        originRing.setAttribute("r", (cell * 0.105).toFixed(1));
+        originRing.setAttribute("fill", pal.from);
+        originRing.setAttribute("fill-opacity", "0.26");
+        originRing.setAttribute("stroke", pal.to);
+        originRing.setAttribute("stroke-width", "1.4");
+        originRing.setAttribute("stroke-opacity", "0.72");
+        originRing.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay}ms both`;
+        g.appendChild(originRing);
+      }
+
       // Soft ambient halo behind the arrow.
       const glow = document.createElementNS(ns, "path");
       glow.setAttribute("d", plan.shaftD);
@@ -2067,6 +2129,22 @@ window.__eyeReportUrl = "";
       ].join(";");
       bodyGroup.appendChild(shaft);
 
+      if (isPrimary) {
+        const sheen = document.createElementNS(ns, "path");
+        sheen.setAttribute("d", plan.shaftD);
+        sheen.setAttribute("fill", "none");
+        sheen.setAttribute("stroke", "#ffffff");
+        sheen.setAttribute("stroke-width", (plan.width * 0.24).toFixed(1));
+        sheen.setAttribute("stroke-linecap", "round");
+        sheen.setAttribute("stroke-opacity", "0.32");
+        sheen.style.cssText = [
+          `stroke-dasharray:${plan.shaftLen.toFixed(1)}`,
+          `stroke-dashoffset:${plan.shaftLen.toFixed(1)}`,
+          `animation:__eyeDraw ${drawMs}ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
+        ].join(";");
+        bodyGroup.appendChild(sheen);
+      }
+
       const head = document.createElementNS(ns, "path");
       head.setAttribute("d", plan.headD);
       head.setAttribute("fill", pal.to);
@@ -2085,8 +2163,22 @@ window.__eyeReportUrl = "";
         ring.setAttribute("stroke", pal.to);
         ring.setAttribute("stroke-width", "1.5");
         ring.setAttribute("stroke-opacity", "0.68");
-        ring.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
+        ring.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both,__eyePulse 2.4s ease-in-out ${delay + headOff + fadeMs}ms infinite`;
         g.appendChild(ring);
+      }
+
+      if (move.kind === "mate" && move.mate > 0) {
+        const mateRing = document.createElementNS(ns, "circle");
+        mateRing.setAttribute("cx", plan.to.x.toFixed(1));
+        mateRing.setAttribute("cy", plan.to.y.toFixed(1));
+        mateRing.setAttribute("r", (cell * 0.30).toFixed(1));
+        mateRing.setAttribute("fill", "none");
+        mateRing.setAttribute("stroke", pal.to);
+        mateRing.setAttribute("stroke-width", "1.3");
+        mateRing.setAttribute("stroke-dasharray", "3 3");
+        mateRing.setAttribute("stroke-opacity", "0.62");
+        mateRing.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
+        g.appendChild(mateRing);
       }
 
       // Eval chip: dark frosted pill, placed without covering other chips or arrows.
@@ -2162,6 +2254,7 @@ window.__eyeReportUrl = "";
   let hudButtons = {};
   let hudDot = null;
   let hudPaceEl = null;
+  let hudAccEl = null;
   let hudPinBtn = null;
   let hudMirrorBtn = null;
   let hudHideBtn = null;
@@ -2188,6 +2281,7 @@ window.__eyeReportUrl = "";
     const target = Boolean(next);
     if (EYE.peeking === target) return;
     EYE.peeking = target;
+    renderPeekDot();
     if (!isOverlayShown()) {
       hideOverlayNow();
       return;
@@ -2217,8 +2311,17 @@ window.__eyeReportUrl = "";
     }
     peekEl.style.display = "block";
     if (peekDot) {
-      peekDot.style.background =
-        EYE.status === "ready" ? "rgba(148,163,184,.13)" : "rgba(148,163,184,.04)";
+      if (EYE.peeking) {
+        const peekAccent = {
+          win: "rgba(74,222,128,.35)",
+          legit: "rgba(94,234,212,.35)",
+          lose: "rgba(244,114,182,.35)",
+        };
+        peekDot.style.background = peekAccent[EYE.mode] || "rgba(94,234,212,.35)";
+      } else {
+        peekDot.style.background =
+          EYE.status === "ready" ? "rgba(148,163,184,.13)" : "rgba(148,163,184,.04)";
+      }
     }
   }
 
@@ -2290,6 +2393,7 @@ window.__eyeReportUrl = "";
     EYE.mode = nextMode;
     if (nextLevel) EYE.legitLevel = nextLevel;
     saveCfg();
+    renderPeekDot();
     renderHud();
     log("mode", EYE.mode, EYE.legitLevel);
     const label =
@@ -2452,6 +2556,7 @@ window.__eyeReportUrl = "";
     }
     EYE.mode = nextMode;
     saveCfg();
+    renderPeekDot();
     renderHud();
     const label =
       nextMode === "win"
@@ -2544,6 +2649,11 @@ window.__eyeReportUrl = "";
     hudPaceEl.style.cssText = "font:700 10px/1 " + FONT + ";margin:0 3px 0 0;min-width:22px;text-align:center;color:#fbbf24";
     hudPaceEl.textContent = "✓";
     hudEl.appendChild(hudPaceEl);
+
+    hudAccEl = document.createElement("span");
+    hudAccEl.style.cssText = "display:none;font:700 10px/1 " + FONT + ";margin:0 3px 0 0;color:#67e8f9;opacity:.88;white-space:nowrap";
+    hudAccEl.title = "Оценка точности партии (Легит)";
+    hudEl.appendChild(hudAccEl);
 
     const makeBtn = (text, onTap) => {
       const btn = document.createElement("button");
@@ -2681,10 +2791,14 @@ window.__eyeReportUrl = "";
     el.style.display = "flex";
 
     const accent = {
-      win: { bg: "rgba(52,211,153,.20)", fg: "#4ade80", bd: "rgba(52,211,153,.45)" },
-      legit: { bg: "rgba(34,211,238,.20)", fg: "#5eead4", bd: "rgba(56,189,248,.45)" },
-      lose: { bg: "rgba(244,63,94,.20)", fg: "#f472b6", bd: "rgba(244,114,182,.45)" },
+      win: { bg: "rgba(52,211,153,.20)", fg: "#4ade80", bd: "rgba(52,211,153,.45)", glow: "rgba(52,211,153,.18)" },
+      legit: { bg: "rgba(34,211,238,.20)", fg: "#5eead4", bd: "rgba(56,189,248,.45)", glow: "rgba(56,189,248,.18)" },
+      lose: { bg: "rgba(244,63,94,.20)", fg: "#f472b6", bd: "rgba(244,114,182,.45)", glow: "rgba(244,114,182,.18)" },
     };
+
+    const modeAccent = accent[EYE.mode] || accent.legit;
+    el.style.borderColor = modeAccent.bd;
+    el.style.boxShadow = `0 8px 24px rgba(0,0,0,.44), 0 0 14px ${modeAccent.glow}`;
 
     if (hudButtons.legit) {
       hudButtons.legit.textContent =
@@ -2704,6 +2818,15 @@ window.__eyeReportUrl = "";
       } else {
         hudPaceEl.textContent = "✓";
         hudPaceEl.style.color = "#34d399";
+      }
+    }
+
+    if (hudAccEl) {
+      if (EYE.mode === "legit" && typeof EYE.legitAcc === "number") {
+        hudAccEl.style.display = "inline";
+        hudAccEl.textContent = `~${EYE.legitAcc}%`;
+      } else {
+        hudAccEl.style.display = "none";
       }
     }
 
@@ -2859,6 +2982,8 @@ window.__eyeReportUrl = "";
         if (sawNonStart) {
           sessionSalt = (Math.imul(sessionSalt, 1664525) + 1013904223) >>> 0;
           sawNonStart = false;
+          legitStats = { moves: 0, totalLossCp: 0, lastFen: "" };
+          EYE.legitAcc = null;
         }
       } else {
         sawNonStart = true;
@@ -2973,6 +3098,9 @@ window.__eyeReportUrl = "";
     selectMoves,
     isObviousCapture,
     humanNaturalness,
+    countPieces,
+    isAttackedByEnemyPawn,
+    estimatedLegitAccuracy,
     computeThinkMs,
     cpOf,
     drawArrows,
