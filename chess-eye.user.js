@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.4.1
+// @version      2.5.0
 // @description  Reads the board, runs Stockfish 19 WASM (fallback SF10), draws smooth curved move arrows with Win / Legit / Lose modes
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -109,6 +109,9 @@ window.__eyeReportUrl = "";
     }
   }
 
+  const IS_MOBILE =
+    typeof navigator !== "undefined" && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
+
   function saveCfg() {
     try {
       if (!window.localStorage) return;
@@ -119,6 +122,7 @@ window.__eyeReportUrl = "";
           legitLevel: EYE.legitLevel,
           hudPos: EYE.hudPos,
           peekOnly: EYE.peekOnly,
+          voice: EYE.voice,
         })
       );
     } catch (_) {
@@ -141,10 +145,12 @@ window.__eyeReportUrl = "";
       ? savedCfg.hudPos
       : null,
     peekOnly: typeof savedCfg.peekOnly === "boolean" ? savedCfg.peekOnly : true,
+    voice: typeof savedCfg.voice === "boolean" ? savedCfg.voice : !IS_MOBILE,
     peeking: false,
     thinkMs: 0,
     fenSince: 0,
     legitAcc: null,
+    lastSpoken: "",
     picked: null,
     moves: [],
     best: null,
@@ -160,6 +166,102 @@ window.__eyeReportUrl = "";
 
   let peekArmed = false;
   let legitStats = { moves: 0, totalLossCp: 0, lastFen: "" };
+  let lastSpokenKey = "";
+
+  const PIECE_RU = { p: "пешка", n: "конь", b: "слон", r: "ладья", q: "ферзь", k: "король" };
+  const PROMO_RU = { q: "ферзя", r: "ладью", b: "слона", n: "коня" };
+  const FILE_RU = { a: "а", b: "бэ", c: "цэ", d: "дэ", e: "е", f: "эф", g: "жэ", h: "аш" };
+  const RANK_RU = { 1: "один", 2: "два", 3: "три", 4: "четыре", 5: "пять", 6: "шесть", 7: "семь", 8: "восемь" };
+
+  function spokenSquare(sq) {
+    if (!sq || sq.length < 2) return sq || "";
+    const f = FILE_RU[sq[0]] || sq[0];
+    const r = RANK_RU[sq[1]] || sq[1];
+    return `${f} ${r}`;
+  }
+
+  function formatMoveSpeech(move, fen) {
+    if (!move || !/^[a-h][1-8][a-h][1-8]/.test(move.uci)) return "";
+    const from = move.uci.slice(0, 2);
+    const to = move.uci.slice(2, 4);
+    const parsed = parseFenBoard(fen);
+    const fromIdx = squareIndex(from);
+    const pieceCh = parsed && fromIdx >= 0 ? parsed.board[fromIdx] : null;
+    const role = pieceCh ? pieceCh.toLowerCase() : null;
+
+    if (role === "k") {
+      const df = FILES.indexOf(to[0]) - FILES.indexOf(from[0]);
+      if (df === 2) return "короткая рокировка";
+      if (df === -2) return "длинная рокировка";
+    }
+
+    const pieceWord = (role && PIECE_RU[role]) || "ход";
+    let text = `${pieceWord} с ${spokenSquare(from)} на ${spokenSquare(to)}`;
+    if (move.uci.length >= 5 && PROMO_RU[move.uci[4]]) {
+      text += `, в ${PROMO_RU[move.uci[4]]}`;
+    }
+    if (move.kind === "mate" && move.mate === 1) {
+      text += ", мат";
+    }
+    return text;
+  }
+
+  function speakText(text) {
+    if (!text) return;
+    EYE.lastSpoken = text;
+    try {
+      const synth = window.speechSynthesis;
+      const Utter = window.SpeechSynthesisUtterance;
+      if (!synth || typeof Utter !== "function") return;
+      if (synth.paused && typeof synth.resume === "function") synth.resume();
+      if (typeof synth.cancel === "function") synth.cancel();
+      const u = new Utter(text);
+      u.lang = "ru-RU";
+      u.rate = 1.08;
+      if (typeof synth.getVoices === "function") {
+        const ru = synth.getVoices().find((v) => v && /^ru/i.test(v.lang || ""));
+        if (ru) u.voice = ru;
+      }
+      synth.speak(u);
+    } catch (_) {
+      /* ignore blocked/unsupported speech */
+    }
+  }
+
+  function maybeSpeakPicked(picked, fen, force) {
+    if (!picked) return;
+    const parts = fen ? String(fen).trim().split(/\s+/) : [];
+    const turn = parts[1] === "b" ? "b" : parts[1] === "w" ? "w" : EYE.turn;
+    const playerTurn = EYE.flipped ? "b" : "w";
+    if (!force && (!EYE.voice || turn !== playerTurn)) return;
+
+    const key = `${fen || ""}|${picked.uci}|${EYE.mode}|${EYE.legitLevel}`;
+    if (!force && key === lastSpokenKey) return;
+    const phrase = formatMoveSpeech(picked, fen);
+    if (!phrase) return;
+    lastSpokenKey = key;
+    speakText(phrase);
+  }
+
+  function toggleVoice() {
+    EYE.voice = !EYE.voice;
+    saveCfg();
+    renderHud();
+    toast(EYE.voice ? "Озвучка: вкл" : "Озвучка: выкл");
+    log("voice", EYE.voice ? "on" : "off");
+    if (EYE.voice && EYE.moves.length) {
+      const picked = EYE.moves.find((m) => m.picked) || EYE.moves[0];
+      if (picked) maybeSpeakPicked(picked, EYE.fen, true);
+    } else if (!EYE.voice) {
+      try {
+        if (window.speechSynthesis && typeof window.speechSynthesis.cancel === "function") {
+          window.speechSynthesis.cancel();
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }
 
   function estimatedLegitAccuracy() {
     if (legitStats.moves < 2) return null;
@@ -1612,6 +1714,7 @@ window.__eyeReportUrl = "";
       renderPeekDot();
       drawArrows();
       renderHud();
+      maybeSpeakPicked(picked, curFen, false);
       log("moves", `[${EYE.mode}]`, selected.map((m) => `${m.picked ? "*" : ""}${m.uci} ${m.score ?? "M" + m.mate}`).join(" | "));
       report("moves");
     },
@@ -2256,6 +2359,7 @@ window.__eyeReportUrl = "";
   let hudPaceEl = null;
   let hudAccEl = null;
   let hudPinBtn = null;
+  let hudVoiceBtn = null;
   let hudMirrorBtn = null;
   let hudHideBtn = null;
   let peekEl = null;
@@ -2589,6 +2693,13 @@ window.__eyeReportUrl = "";
         } else if (code === "KeyP" || k === "p" || k === "з") {
           if (e.preventDefault) e.preventDefault();
           togglePeekOnly();
+        } else if (code === "KeyV" || k === "v" || k === "м") {
+          if (e.preventDefault) e.preventDefault();
+          toggleVoice();
+        } else if (code === "KeyR" || k === "r" || k === "к") {
+          if (e.preventDefault) e.preventDefault();
+          const p = EYE.moves.find((m) => m.picked) || EYE.moves[0];
+          if (p) maybeSpeakPicked(p, EYE.fen, true);
         } else if (code === "KeyF" || k === "f" || k === "а") {
           if (e.preventDefault) e.preventDefault();
           toggleMirror();
@@ -2780,6 +2891,11 @@ window.__eyeReportUrl = "";
     hudMirrorBtn.style.padding = "6px 7px";
     hudEl.appendChild(hudMirrorBtn);
 
+    hudVoiceBtn = makeBtn("🔊", () => toggleVoice());
+    hudVoiceBtn.title = "Озвучка хода в наушники (Ctrl+Shift+V)";
+    hudVoiceBtn.style.padding = "6px 7px";
+    hudEl.appendChild(hudVoiceBtn);
+
     hudPinBtn = makeBtn("🔒", () => togglePeekOnly());
     hudPinBtn.title = "Режим показа: удержание / закрепить (Ctrl+Shift+P)";
     hudPinBtn.style.padding = "6px 7px";
@@ -2876,6 +2992,11 @@ window.__eyeReportUrl = "";
 
     if (hudPinBtn) {
       hudPinBtn.textContent = EYE.peekOnly ? "🔒" : "📌";
+    }
+
+    if (hudVoiceBtn) {
+      hudVoiceBtn.textContent = EYE.voice ? "🔊" : "🔇";
+      hudVoiceBtn.style.opacity = EYE.voice ? "1" : "0.55";
     }
 
     if (hudPaceEl) {
@@ -3131,6 +3252,13 @@ window.__eyeReportUrl = "";
         } else if (code === "KeyP" || key === "p" || key === "з") {
           block();
           togglePeekOnly();
+        } else if (code === "KeyV" || key === "v" || key === "м") {
+          block();
+          toggleVoice();
+        } else if (code === "KeyR" || key === "r" || key === "к") {
+          block();
+          const p = EYE.moves.find((m) => m.picked) || EYE.moves[0];
+          if (p) maybeSpeakPicked(p, EYE.fen, true);
         } else if (code === "Digit1" || key === "1" || key === "!") {
           block();
           setMode("win");
@@ -3188,6 +3316,9 @@ window.__eyeReportUrl = "";
     toggleMirror,
     setPeeking,
     togglePeekOnly,
+    toggleVoice,
+    formatMoveSpeech,
+    maybeSpeakPicked,
     installHudToggle,
     installPeekButton,
     ensureHud,
