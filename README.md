@@ -35,7 +35,7 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
 - Boots Stockfish in a blob worker (two-pass deep + wide search, ~0.4–1 s).
 - Supports **3 live modes** from the floating pill bar:
   - **Выигрыш (`win`)**: deep top moves (`#1` best, `#2` good) with slight natural variation among near-equal winning moves and clear contrast on bad/awful moves.
-  - **Легит (`legit`, default)**: plays like a human, not like an engine — prefers natural moves (castling, development), keeps critical defensive saves, shows a human think-time pacing cue (`⏳` / `✓`), and always suggests obvious captures/recaptures and mates-in-1. Tapping **Легит**
+  - **Легит (`legit`, default)**: plays like a human, not like an engine — prefers natural moves (castling, development), avoids naive pawn-guarded traps, tightens technique cleanly in simplified endgames, keeps critical defensive saves, shows a human think-time pacing cue (`⏳` / `✓`) plus live estimated session accuracy (`~XX%`), and always suggests obvious captures/recaptures, queen promotions, and mates-in-1. Tapping **Легит**
     again cycles **75% → 83% → 90%**. The number is how often the engine move survives:
     - `75%` — slips up to ~1.5 pawns, one move in four.
     - `83%` — slips up to ~0.8 pawn, one move in six.
@@ -44,7 +44,7 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
     dial only moves the target, so 75% can never come out stronger than 90%.
   - **Проигр. (`lose`)**: wide scan across legal moves to suggest gradual, natural-looking losing slips (without dumping pieces all at once), alongside a heavy blunder and worst line for reference.
 - **Stealth Hold-to-Peek**: positions still analyse continuously in the background, while arrows and the HUD stay completely hidden until you press and hold the invisible corner button (bottom-left `44×44` zone with a faint 3px ready speck). Release and everything disappears in `0 ms`. While holding the corner, you can tap the HUD with a second finger or slide horizontally from the corner to switch modes (`Выигрыш ↔ Легит 75%/83%/90% ↔ Проигр.`).
-- Smooth curved SVG arrows for knight moves and overlapping corridors, gentle gradients with a crisp dark rim, and collision-free eval pills.
+- Smooth curved SVG arrows for knight moves and overlapping corridors, gentle gradients with a crisp dark rim, inner highlight sheen, origin/target/checkmate accent rings, and collision-free eval pills.
 
 ## Controls & Gestures
 
