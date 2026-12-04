@@ -1,6 +1,6 @@
 # Chess Eye — userscript
 
-Stockfish 19 Lite WASM (with automatic Stockfish 10 asm.js fallback) running inside the page, four ranked arrows over the board on taketaketake.com. Nothing leaves the device.
+Stockfish 19 Lite WASM (with automatic offline Stockfish 10 asm.js fallback) running inside the page, four ranked arrows and desktop headphone voice prompter over the board on **taketaketake.com**, **chess.com**, **lichess.org**, **chess24.com**, **chesstempo.com**, **chessarena.com**, **worldchess.com**, and **chesskid.com**. Nothing leaves the device.
 
 - `chess-eye.user.js` — the userscript (board reader, arrow renderer, engine client)
 - `eye.user.js` — same file at the old path, kept so earlier installs keep updating
