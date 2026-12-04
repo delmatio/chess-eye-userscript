@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.4.0
+// @version      2.4.1
 // @description  Reads the board, runs Stockfish 19 WASM (fallback SF10), draws smooth curved move arrows with Win / Legit / Lose modes
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -2313,14 +2313,16 @@ window.__eyeReportUrl = "";
     if (peekDot) {
       if (EYE.peeking) {
         const peekAccent = {
-          win: "rgba(74,222,128,.35)",
-          legit: "rgba(94,234,212,.35)",
-          lose: "rgba(244,114,182,.35)",
+          win: "rgba(74,222,128,.62)",
+          legit: "rgba(94,234,212,.62)",
+          lose: "rgba(244,114,182,.62)",
         };
-        peekDot.style.background = peekAccent[EYE.mode] || "rgba(94,234,212,.35)";
+        peekDot.style.background = peekAccent[EYE.mode] || "rgba(94,234,212,.62)";
+        peekDot.style.transform = "scale(1.25)";
       } else {
         peekDot.style.background =
-          EYE.status === "ready" ? "rgba(148,163,184,.13)" : "rgba(148,163,184,.04)";
+          EYE.status === "ready" ? "rgba(148,163,184,.30)" : "rgba(148,163,184,.12)";
+        peekDot.style.transform = "scale(1)";
       }
     }
   }
@@ -2338,9 +2340,11 @@ window.__eyeReportUrl = "";
     peekEl.style.cssText = [
       "position:fixed",
       "left:0",
+      "left:env(safe-area-inset-left,0px)",
       "bottom:0",
-      "width:44px",
-      "height:44px",
+      "bottom:env(safe-area-inset-bottom,0px)",
+      "width:68px",
+      "height:68px",
       "z-index:2147483647",
       "background:transparent",
       "border:none",
@@ -2357,13 +2361,15 @@ window.__eyeReportUrl = "";
     peekDot = document.createElement("span");
     peekDot.style.cssText = [
       "position:absolute",
-      "left:5px",
-      "bottom:5px",
-      "width:3px",
-      "height:3px",
+      "left:16px",
+      "bottom:16px",
+      "width:6px",
+      "height:6px",
       "border-radius:50%",
       "pointer-events:none",
-      "background:rgba(148,163,184,.05)",
+      "background:rgba(148,163,184,.12)",
+      "box-shadow:0 0 6px rgba(148,163,184,.16)",
+      "transition:background .12s,transform .12s",
     ].join(";");
     peekEl.appendChild(peekDot);
 
@@ -2495,6 +2501,13 @@ window.__eyeReportUrl = "";
       if (e.cancelable) e.preventDefault();
       if (e.stopPropagation) e.stopPropagation();
       activePointerId = e.pointerId;
+      if (el.setPointerCapture && e.pointerId !== undefined) {
+        try {
+          el.setPointerCapture(e.pointerId);
+        } catch (_) {
+          /* ignore unsupported capture */
+        }
+      }
       startSlide(e.clientX);
       setPeeking(true);
     });
@@ -2520,25 +2533,80 @@ window.__eyeReportUrl = "";
     listen(window, "pointerup", onPointerEnd, { passive: true, capture: true });
     listen(window, "pointercancel", onPointerEnd, { passive: true, capture: true });
 
+    listen(
+      window,
+      "wheel",
+      (e) => {
+        if (activePointerId === null && !keyPeeking) return;
+        if (!e || !e.deltaY) return;
+        if (e.cancelable && e.preventDefault) e.preventDefault();
+        const dir = e.deltaY > 0 ? 1 : -1;
+        const len = PEEK_STATES.length;
+        const nextIdx = ((currentPeekStateIdx() + dir) % len + len) % len;
+        applyPeekState(nextIdx);
+      },
+      { passive: false, capture: true }
+    );
+
     listen(el, "contextmenu", (e) => {
       if (e && e.preventDefault) e.preventDefault();
     });
 
-    listen(window, "keydown", (e) => {
-      if (e.code !== "Backquote" || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
-      const tgt = e.target;
-      const tag = tgt && tgt.tagName ? String(tgt.tagName).toUpperCase() : "";
-      if (tag === "INPUT" || tag === "TEXTAREA" || (tgt && tgt.isContentEditable)) return;
-      if (e.repeat) return;
-      keyPeeking = true;
-      setPeeking(true);
-    });
+    const isPeekKey = (e) =>
+      e.code === "Backquote" || e.key === "`" || e.key === "~" || e.key === "ё" || e.key === "Ё";
 
-    listen(window, "keyup", (e) => {
-      if (e.code !== "Backquote" || !keyPeeking) return;
-      keyPeeking = false;
-      if (activeTouchId === null && activePointerId === null) setPeeking(false);
-    });
+    listen(
+      window,
+      "keydown",
+      (e) => {
+        const tgt = e.target;
+        const tag = tgt && tgt.tagName ? String(tgt.tagName).toUpperCase() : "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || (tgt && tgt.isContentEditable)) return;
+
+        if (isPeekKey(e) && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+          if (!e.repeat) {
+            keyPeeking = true;
+            setPeeking(true);
+          }
+          return;
+        }
+
+        if (!keyPeeking || e.ctrlKey || e.metaKey || e.altKey) return;
+        const code = e.code || "";
+        const k = String(e.key || "").toLowerCase();
+        if (code === "Digit1" || k === "1") {
+          if (e.preventDefault) e.preventDefault();
+          setMode("win");
+        } else if (code === "Digit2" || k === "2") {
+          if (e.preventDefault) e.preventDefault();
+          setMode("legit");
+        } else if (code === "Digit3" || k === "3") {
+          if (e.preventDefault) e.preventDefault();
+          setMode("lose");
+        } else if (code === "KeyM" || k === "m" || k === "ь" || code === "Tab") {
+          if (e.preventDefault) e.preventDefault();
+          cycleMode();
+        } else if (code === "KeyP" || k === "p" || k === "з") {
+          if (e.preventDefault) e.preventDefault();
+          togglePeekOnly();
+        } else if (code === "KeyF" || k === "f" || k === "а") {
+          if (e.preventDefault) e.preventDefault();
+          toggleMirror();
+        }
+      },
+      { capture: true }
+    );
+
+    listen(
+      window,
+      "keyup",
+      (e) => {
+        if (!isPeekKey(e) || !keyPeeking) return;
+        keyPeeking = false;
+        if (activeTouchId === null && activePointerId === null) setPeeking(false);
+      },
+      { capture: true }
+    );
 
     listen(window, "blur", releaseAll);
     listen(document, "visibilitychange", () => {
@@ -2670,16 +2738,9 @@ window.__eyeReportUrl = "";
         "white-space:nowrap",
         "transition:background .15s,color .15s,border-color .15s",
       ].join(";");
-      let lastTapAt = 0;
-      const fire = () => {
-        if (hudEl.__dragMoved) return;
-        const now = performance.now();
-        if (now - lastTapAt < 320) return;
-        lastTapAt = now;
-        onTap();
-      };
-      // Handle touchend directly so multi-touch (holding #__eye_peek with another
-      // finger) activates buttons even when iOS Safari suppresses synthetic click.
+      let lastTouchAt = -Infinity;
+      // Direct touchend so iOS multi-touch (holding #__eye_peek with another
+      // finger) activates buttons even when Safari suppresses synthetic click.
       listen(
         btn,
         "touchend",
@@ -2688,19 +2749,16 @@ window.__eyeReportUrl = "";
           if (hudEl.__dragMoved) return;
           if (e && e.cancelable) e.preventDefault();
           if (e && e.stopPropagation) e.stopPropagation();
-          fire();
+          lastTouchAt = performance.now();
+          onTap();
         },
         { passive: false }
       );
-      listen(btn, "pointerup", (e) => {
-        if (e && e.pointerType === "touch") return;
-        if (e && e.button && e.button !== 0) return;
-        if (e && e.stopPropagation) e.stopPropagation();
-        fire();
-      });
       listen(btn, "click", (e) => {
         if (e && e.stopPropagation) e.stopPropagation();
-        fire();
+        if (performance.now() - lastTouchAt < 450) return;
+        if (hudEl.__dragMoved) return;
+        onTap();
       });
       return btn;
     };
@@ -2710,6 +2768,9 @@ window.__eyeReportUrl = "";
       legit: makeBtn("Легит", () => setMode("legit")),
       lose: makeBtn("Проигр.", () => setMode("lose")),
     };
+    hudButtons.win.title = "Победа (Ё+1 / Ctrl+Shift+1)";
+    hudButtons.legit.title = "Легит — повторно меняет % (Ё+2 / Ctrl+Shift+2)";
+    hudButtons.lose.title = "Проигрыш (Ё+3 / Ctrl+Shift+3)";
     hudEl.appendChild(hudButtons.win);
     hudEl.appendChild(hudButtons.legit);
     hudEl.appendChild(hudButtons.lose);
@@ -2743,6 +2804,14 @@ window.__eyeReportUrl = "";
 
     listen(hudEl, "pointerdown", (e) => {
       if (e.button && e.button !== 0) return;
+      const tgt = e.target;
+      if (
+        tgt &&
+        (String(tgt.tagName || "").toUpperCase() === "BUTTON" ||
+          (typeof tgt.closest === "function" && tgt.closest("button")))
+      ) {
+        return;
+      }
       if (e.stopPropagation) e.stopPropagation();
       hudEl.__dragMoved = false;
       const rect = hudEl.getBoundingClientRect ? hudEl.getBoundingClientRect() : { left: 10, top: 8 };
@@ -2774,8 +2843,8 @@ window.__eyeReportUrl = "";
         if (hudEl) hudEl.__dragMoved = false;
       }, 40);
     };
-    listen(window, "pointerup", endDrag);
-    listen(window, "pointercancel", endDrag);
+    listen(window, "pointerup", endDrag, { capture: true });
+    listen(window, "pointercancel", endDrag, { capture: true });
 
     host.appendChild(hudEl);
     return hudEl;
@@ -3040,33 +3109,41 @@ window.__eyeReportUrl = "";
     };
 
     window.addEventListener("touchstart", onStart, { passive: true, capture: true });
-    // Desktop testing path: same gestures with the control key held.
-    window.addEventListener("keydown", (event) => {
-      if (!event.ctrlKey || !event.shiftKey) return;
-      const key = String(event.key).toLowerCase();
-      if (key === "h") {
-        event.preventDefault();
-        toggleHud();
-      } else if (key === "f") {
-        event.preventDefault();
-        toggleMirror();
-      } else if (key === "m") {
-        event.preventDefault();
-        cycleMode();
-      } else if (key === "p") {
-        event.preventDefault();
-        togglePeekOnly();
-      } else if (key === "1") {
-        event.preventDefault();
-        setMode("win");
-      } else if (key === "2") {
-        event.preventDefault();
-        setMode("legit");
-      } else if (key === "3") {
-        event.preventDefault();
-        setMode("lose");
-      }
-    });
+    // Desktop shortcuts: match event.code first so Shift (!/@/#) and RU layout work reliably.
+    window.addEventListener(
+      "keydown",
+      (event) => {
+        if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return;
+        const code = event.code || "";
+        const key = String(event.key || "").toLowerCase();
+        const block = () => {
+          if (event.preventDefault) event.preventDefault();
+        };
+        if (code === "KeyH" || key === "h" || key === "р") {
+          block();
+          toggleHud();
+        } else if (code === "KeyF" || key === "f" || key === "а") {
+          block();
+          toggleMirror();
+        } else if (code === "KeyM" || key === "m" || key === "ь") {
+          block();
+          cycleMode();
+        } else if (code === "KeyP" || key === "p" || key === "з") {
+          block();
+          togglePeekOnly();
+        } else if (code === "Digit1" || key === "1" || key === "!") {
+          block();
+          setMode("win");
+        } else if (code === "Digit2" || key === "2" || key === "@" || key === '"') {
+          block();
+          setMode("legit");
+        } else if (code === "Digit3" || key === "3" || key === "#" || key === "№") {
+          block();
+          setMode("lose");
+        }
+      },
+      { capture: true }
+    );
   }
 
   function boot() {
@@ -3111,6 +3188,9 @@ window.__eyeReportUrl = "";
     toggleMirror,
     setPeeking,
     togglePeekOnly,
+    installHudToggle,
+    installPeekButton,
+    ensureHud,
     armPeek: () => {
       peekArmed = true;
     },
