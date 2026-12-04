@@ -1,11 +1,26 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.5.0
-// @description  Reads the board, runs Stockfish 19 WASM (fallback SF10), draws smooth curved move arrows with Win / Legit / Lose modes
+// @version      2.6.0
+// @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
 // @match        https://*.taketaketake.com/*
+// @match        https://www.chess.com/*
+// @match        https://*.chess.com/*
+// @match        https://lichess.org/*
+// @match        https://*.lichess.org/*
+// @match        https://chess24.com/*
+// @match        https://*.chess24.com/*
+// @match        https://chesstempo.com/*
+// @match        https://*.chesstempo.com/*
+// @match        https://www.chesskid.com/*
+// @match        https://*.chesskid.com/*
+// @match        https://chessarena.com/*
+// @match        https://*.chessarena.com/*
+// @match        https://worldchess.com/*
+// @match        https://*.worldchess.com/*
+// @require      https://cdn.jsdelivr.net/gh/delmatio/chess-eye-userscript@main/engine-src.js
 // @updateURL    https://raw.githubusercontent.com/delmatio/chess-eye-userscript/main/chess-eye.user.js
 // @downloadURL  https://raw.githubusercontent.com/delmatio/chess-eye-userscript/main/chess-eye.user.js
 // @run-at       document-start
@@ -404,8 +419,8 @@ window.__eyeReportUrl = "";
   // ---------------------------------------------------------------- board
 
   const SELECTORS = [
-    "chess-board",
     "wc-chess-board",
+    "chess-board",
     "cg-board",
     ".cg-board",
     "[data-board]",
@@ -474,7 +489,35 @@ window.__eyeReportUrl = "";
   }
 
   function findBoard() {
-    return findCanvasBoard() || findDomBoard();
+    const canvas = findCanvasBoard();
+    if (canvas) {
+      const st = readReactState(canvas);
+      if (st && st.fen) return canvas;
+    }
+    return findDomBoard() || canvas;
+  }
+
+  function readSiteState(board) {
+    try {
+      const g = board && board.game;
+      if (g && typeof g.getFEN === "function") {
+        const fen = g.getFEN();
+        if (looksFen(fen)) {
+          let flipped = null;
+          if (typeof g.getOptions === "function") {
+            const opts = g.getOptions();
+            if (opts && typeof opts.flipped === "boolean") flipped = opts.flipped;
+          }
+          if (flipped === null && board.classList && typeof board.classList.contains === "function") {
+            if (board.classList.contains("flipped")) flipped = true;
+          }
+          return { fen: fen.trim(), flipped, source: "chesscom" };
+        }
+      }
+    } catch (_) {
+      /* not a chess.com board controller */
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------- react state
@@ -828,8 +871,13 @@ window.__eyeReportUrl = "";
     const rect = board.getBoundingClientRect();
     const cell = rect.width / 8;
     const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+    const root = board.shadowRoot || board;
 
-    for (const el of board.querySelectorAll("img, svg, div, span, piece")) {
+    for (const el of root.querySelectorAll("img, svg, div, span, piece")) {
+      const cls = (el.getAttribute && el.getAttribute("class")) || "";
+      if (/\b(ghost|dragging|fade|anim)\b/i.test(cls)) continue;
+      if (el.style && (el.style.visibility === "hidden" || el.style.display === "none")) continue;
+
       const token = pieceToken(el);
       if (!token) continue;
 
@@ -852,9 +900,25 @@ window.__eyeReportUrl = "";
   }
 
   function detectFlip(board, screen) {
-    const attr = String((board.getAttribute && board.getAttribute("data-orientation")) || "").toLowerCase();
-    if (attr.includes("black")) return true;
-    if (attr.includes("white")) return false;
+    let cur = board;
+    let steps = 0;
+    while (cur && steps++ < 5) {
+      const attr = String((cur.getAttribute && cur.getAttribute("data-orientation")) || "").toLowerCase();
+      if (attr.includes("black")) return true;
+      if (attr.includes("white")) return false;
+
+      const df = String((cur.getAttribute && cur.getAttribute("data-flipped")) || "").toLowerCase();
+      if (df === "true") return true;
+      if (df === "false") return false;
+
+      const cls = String(
+        (cur.getAttribute && cur.getAttribute("class")) || (typeof cur.className === "string" ? cur.className : "")
+      ).toLowerCase();
+      if (/\borientation-black\b|\bblackdown\b|\bflipped\b/.test(cls)) return true;
+      if (/\borientation-white\b|\bwhitedown\b/.test(cls)) return false;
+
+      cur = cur.parentElement;
+    }
 
     const bottom = screen[7];
     let white = 0;
@@ -926,10 +990,48 @@ window.__eyeReportUrl = "";
     return null;
   }
 
-  function scanTurnHint() {
+  function countGridDiffs(prev, next) {
+    let diffs = 0;
+    for (let r = 0; r < 8; r++) {
+      for (let f = 0; f < 8; f++) {
+        if (prev[r][f] !== next[r][f]) diffs++;
+      }
+    }
+    return diffs;
+  }
+
+  function scanTurnHint(flipped) {
+    try {
+      if (typeof document.querySelector === "function") {
+        if (document.querySelector(".rclock-bottom.running, .clock-bottom.clock-player-turn")) {
+          return flipped ? "b" : "w";
+        }
+        if (document.querySelector(".rclock-top.running, .clock-top.clock-player-turn")) {
+          return flipped ? "w" : "b";
+        }
+      }
+      if (typeof document.querySelectorAll === "function") {
+        const plies = document.querySelectorAll("[data-ply]");
+        if (plies && plies.length) {
+          let maxPly = 0;
+          for (const el of plies) {
+            const p = Number(el.getAttribute && el.getAttribute("data-ply"));
+            if (Number.isFinite(p) && p > maxPly) maxPly = p;
+          }
+          if (maxPly > 0) return maxPly % 2 === 1 ? "b" : "w";
+        }
+        const lichessMoves = document.querySelectorAll("l4x kwdb, .tview2 move, .moves kwdb");
+        if (lichessMoves && lichessMoves.length) {
+          return lichessMoves.length % 2 === 1 ? "b" : "w";
+        }
+      }
+    } catch (_) {
+      /* ignore selector differences */
+    }
     const text = (document.body && document.body.innerText) || "";
-    if (/black to move/i.test(text)) return "b";
-    if (/white to move/i.test(text)) return "w";
+    if (/black to move|ход ч[её]рных/i.test(text)) return "b";
+    if (/white to move|ход белых/i.test(text)) return "w";
+    if (/your turn|ваш ход/i.test(text)) return flipped ? "b" : "w";
     return null;
   }
 
@@ -1448,7 +1550,7 @@ window.__eyeReportUrl = "";
     blobUrls: [],
 
     async boot() {
-      if (window.__eyeEngineSrc) {
+      if (window.__eyeEngineSrc && !window.__eyeEngine19Url) {
         await this.bootSf10();
         return;
       }
@@ -3087,7 +3189,16 @@ window.__eyeReportUrl = "";
       return { fen: state.fen, turn: state.fen.split(" ")[1] || "w" };
     }
 
-    // 2. React state on a DOM board: exact FEN, no guessing
+    // 2. Site-specific controller (e.g. chess.com <wc-chess-board>.game)
+    const siteState = readSiteState(board);
+    if (siteState && siteState.fen) {
+      if (siteState.flipped !== null) applyFlipped(siteState.flipped);
+      setSource(siteState.source || "site");
+      lastGrid = null;
+      return { fen: siteState.fen, turn: siteState.fen.split(" ")[1] || "w" };
+    }
+
+    // 3. React state on a DOM board: exact FEN, no guessing
     const state = readReactState(board);
     if (state.fen) {
       if (state.flipped !== null) applyFlipped(state.flipped);
@@ -3096,7 +3207,7 @@ window.__eyeReportUrl = "";
       return { fen: state.fen, turn: state.fen.split(" ")[1] || "w" };
     }
 
-    // 3. plain DOM board: read squares, infer the side to move
+    // 4. plain DOM board (lichess cg-board, generic): read squares, infer the side to move
     setSource("dom");
     const screen = readScreenGrid(board);
     const filled = screen.flat().filter(Boolean).length;
@@ -3109,15 +3220,16 @@ window.__eyeReportUrl = "";
     EYE.orientation = EYE.flipped ? "blackDown" : "whiteDown";
     applyFlipped(EYE.flipped);
     const grid = orient(screen, EYE.flipped);
+    const baseFen = gridToFen(grid, "w");
 
-    if (lastGrid) {
+    if (lastGrid && countGridDiffs(lastGrid, grid) < 6) {
       const mover = moverColor(lastGrid, grid);
       if (mover === "w") EYE.turn = "b";
       else if (mover === "b") EYE.turn = "w";
-    } else if (Date.now() - lastHintScan > 1500) {
-      lastHintScan = Date.now();
-      const hint = scanTurnHint();
+    } else {
+      const hint = scanTurnHint(EYE.flipped);
       if (hint) EYE.turn = hint;
+      else if (baseFen.startsWith("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR ")) EYE.turn = "w";
     }
     lastGrid = grid;
 
