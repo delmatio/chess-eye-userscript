@@ -55,7 +55,7 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
 | 3 fingers, triple tap | hide / show everything (including the corner speck) |
 | 4 fingers, single tap | flip the arrow mirror by hand |
 
-Desktop: hold `` ` `` (`Ё`) to peek — while holding, press `1`/`2`/`3`/`M`/`P`/`F` or scroll mouse wheel to switch modes; layout-independent shortcuts `Ctrl+Shift+1/2/3` direct mode, `Ctrl+Shift+M` cycle mode, `Ctrl+Shift+P` toggle hold/pin, `Ctrl+Shift+H` HUD, `Ctrl+Shift+F` mirror.
+Desktop: hold `` ` `` (`Ё`) to peek — while holding, press `1`/`2`/`3`/`M`/`P`/`V`/`R`/`F` or scroll mouse wheel to switch modes; layout-independent shortcuts `Ctrl+Shift+1/2/3` direct mode, `Ctrl+Shift+M` cycle mode, `Ctrl+Shift+V` toggle Russian voice prompter in headphones (`🔊`/`🔇`, default on desktop, off on mobile), `Ctrl+Shift+R` repeat spoken move, `Ctrl+Shift+P` toggle hold/pin, `Ctrl+Shift+H` HUD, `Ctrl+Shift+F` mirror.
 
 ## Notes
 
