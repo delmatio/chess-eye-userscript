@@ -43,7 +43,7 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
     The three levels always stay ordered: the same position gives the same roll, and the
     dial only moves the target, so 75% can never come out stronger than 90%.
   - **Проигр. (`lose`)**: wide scan across legal moves to suggest gradual, natural-looking losing slips (without dumping pieces all at once), alongside a heavy blunder and worst line for reference.
-- **Stealth Hold-to-Peek**: positions still analyse continuously in the background, while arrows and the HUD stay completely hidden until you press and hold the invisible corner button (bottom-left `44×44` zone with a faint 3px ready speck). Release and everything disappears in `0 ms`. While holding the corner, you can tap the HUD with a second finger or slide horizontally from the corner to switch modes (`Выигрыш ↔ Легит 75%/83%/90% ↔ Проигр.`).
+- **Stealth Hold-to-Peek**: positions still analyse continuously in the background, while arrows and the HUD stay completely hidden until you press and hold the corner zone (bottom-left `68×68` zone with `safe-area-inset` padding and a `6px` dot inset `16px` from Safari's rounded corner). Release and everything disappears in `0 ms`. While holding the corner, you can tap the HUD with a second finger or slide horizontally from the corner to switch modes (`Выигрыш ↔ Легит 75%/83%/90% ↔ Проигр.`).
 - Smooth curved SVG arrows for knight moves and overlapping corridors, gentle gradients with a crisp dark rim, inner highlight sheen, origin/target/checkmate accent rings, and collision-free eval pills.
 
 ## Controls & Gestures
@@ -51,11 +51,11 @@ Tampermonkey or Violentmonkey, then paste the raw file contents into a new scrip
 | Gesture / Control | Action |
 | --- | --- |
 | Bottom-left corner (hold) | Hold to peek arrows + HUD; slide horizontally to cycle modes; release to hide immediately |
-| Floating pill bar | Switch **Выигрыш / Легит / Проигр.**, cycle Legit `%`, pacing cue (`⏳`/`✓`), pin/hold (`🔒`/`📌`), mirror (`↻`), hide (`✕`), or drag anywhere |
+| Floating pill bar | Switch **Выигрыш / Легит / Проигр.**, cycle Legit `%`, pacing cue (`⏳`/`✓`), live accuracy (`~XX%`), pin/hold (`🔒`/`📌`), mirror (`↻`), hide (`✕`), or drag anywhere |
 | 3 fingers, triple tap | hide / show everything (including the corner speck) |
 | 4 fingers, single tap | flip the arrow mirror by hand |
 
-Desktop: hold `` ` `` (`Ё`) to peek, `Ctrl+Shift+P` toggle hold/pin, `Ctrl+Shift+H` HUD, `Ctrl+Shift+F` mirror, `Ctrl+Shift+M` cycle mode, `Ctrl+Shift+1/2/3` direct mode.
+Desktop: hold `` ` `` (`Ё`) to peek — while holding, press `1`/`2`/`3`/`M`/`P`/`F` or scroll mouse wheel to switch modes; layout-independent shortcuts `Ctrl+Shift+1/2/3` direct mode, `Ctrl+Shift+M` cycle mode, `Ctrl+Shift+P` toggle hold/pin, `Ctrl+Shift+H` HUD, `Ctrl+Shift+F` mirror.
 
 ## Notes
 
