@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.6.0
+// @version      2.6.1
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -459,8 +459,28 @@ window.__eyeReportUrl = "";
     return best;
   }
 
+  function hasDomPieces(el) {
+    try {
+      const root = el.shadowRoot || el;
+      if (!root || typeof root.querySelectorAll !== "function") return false;
+      let count = 0;
+      for (const kid of root.querySelectorAll("img, svg, div, span, piece")) {
+        if (pieceToken(kid)) {
+          count++;
+          if (count >= 4) return true;
+        }
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    return false;
+  }
+
   function findDomBoard() {
     if (!document.body) return null;
+    let bestSel = null;
+    let bestSelArea = Infinity;
+    let fallbackSel = null;
     for (const sel of SELECTORS) {
       let nodes;
       try {
@@ -469,20 +489,42 @@ window.__eyeReportUrl = "";
         continue;
       }
       for (const el of nodes) {
-        if (looksSquare(el)) return el;
+        const r = boxOf(el);
+        if (!r) continue;
+        const area = r.width * r.height;
+        if (!fallbackSel) fallbackSel = el;
+        if ((hasDomPieces(el) || readSiteState(el) || readReactState(el).fen) && area < bestSelArea) {
+          bestSel = el;
+          bestSelArea = area;
+        }
       }
+      if (bestSel) return bestSel;
     }
+    if (fallbackSel) return fallbackSel;
 
     let best = null;
-    let bestArea = 0;
+    let bestArea = Infinity;
     for (const el of document.body.querySelectorAll("div, svg")) {
-      if (!looksSquare(el)) continue;
+      const r = boxOf(el);
+      if (!r) continue;
       if (el.querySelectorAll("*").length < 32) continue;
-      const r = el.getBoundingClientRect();
       const area = r.width * r.height;
-      if (area > bestArea) {
+      if (hasDomPieces(el) && area < bestArea) {
         best = el;
         bestArea = area;
+      }
+    }
+    if (best) return best;
+
+    let maxArea = 0;
+    for (const el of document.body.querySelectorAll("div, svg")) {
+      const r = boxOf(el);
+      if (!r) continue;
+      if (el.querySelectorAll("*").length < 32) continue;
+      const area = r.width * r.height;
+      if (area > maxArea) {
+        best = el;
+        maxArea = area;
       }
     }
     return best;
@@ -497,9 +539,61 @@ window.__eyeReportUrl = "";
     return findDomBoard() || canvas;
   }
 
+  function boardRect(board) {
+    const raw = board.getBoundingClientRect();
+    if (!board || String(board.tagName).toUpperCase() === "CANVAS") return raw;
+    try {
+      const root = board.shadowRoot || board;
+      if (!root || typeof root.querySelectorAll !== "function") return raw;
+      const flipped = detectFlip(board, null);
+      const cells = [];
+      const lefts = [];
+      const tops = [];
+      for (const el of root.querySelectorAll("img, svg, div, span, piece")) {
+        const cls = (el.getAttribute && el.getAttribute("class")) || "";
+        if (/\b(ghost|dragging|fade|anim)\b/i.test(cls)) continue;
+        if (el.style && (el.style.visibility === "hidden" || el.style.display === "none")) continue;
+        const m = cls.match(/\bsquare-([1-8])([1-8])\b/);
+        if (!m || !pieceToken(el)) continue;
+        const box = el.getBoundingClientRect();
+        if (box.width < 15 || box.height < 15) continue;
+        if (Math.abs(box.width - box.height) > box.width * 0.25) continue;
+
+        const fileNum = Number(m[1]);
+        const rankNum = Number(m[2]);
+        const col = flipped ? 8 - fileNum : fileNum - 1;
+        const row = flipped ? rankNum - 1 : 8 - rankNum;
+        cells.push(box.width);
+        lefts.push(box.left - col * box.width);
+        tops.push(box.top - row * box.height);
+        if (cells.length >= 12) break;
+      }
+      if (cells.length >= 2) {
+        const med = (arr) => {
+          const s = arr.slice().sort((a, b) => a - b);
+          return s[Math.floor(s.length / 2)];
+        };
+        const cell = med(cells);
+        const left = med(lefts);
+        const top = med(tops);
+        const size = cell * 8;
+        return { left, top, width: size, height: size, right: left + size, bottom: top + size };
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    return raw;
+  }
+
   function readSiteState(board) {
     try {
-      const g = board && board.game;
+      const target =
+        board && board.game
+          ? board
+          : board && typeof board.querySelector === "function"
+          ? board.querySelector("wc-chess-board, chess-board")
+          : null;
+      const g = target && target.game;
       if (g && typeof g.getFEN === "function") {
         const fen = g.getFEN();
         if (looksFen(fen)) {
@@ -508,8 +602,8 @@ window.__eyeReportUrl = "";
             const opts = g.getOptions();
             if (opts && typeof opts.flipped === "boolean") flipped = opts.flipped;
           }
-          if (flipped === null && board.classList && typeof board.classList.contains === "function") {
-            if (board.classList.contains("flipped")) flipped = true;
+          if (flipped === null && target.classList && typeof target.classList.contains === "function") {
+            if (target.classList.contains("flipped")) flipped = true;
           }
           return { fen: fen.trim(), flipped, source: "chesscom" };
         }
@@ -868,7 +962,7 @@ window.__eyeReportUrl = "";
 
   // Screen-space grid: row 0 is the top of the board as drawn.
   function readScreenGrid(board) {
-    const rect = board.getBoundingClientRect();
+    const rect = boardRect(board);
     const cell = rect.width / 8;
     const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
     const root = board.shadowRoot || board;
@@ -920,6 +1014,7 @@ window.__eyeReportUrl = "";
       cur = cur.parentElement;
     }
 
+    if (!screen || !screen[7]) return EYE.flipped;
     const bottom = screen[7];
     let white = 0;
     let black = 0;
@@ -2204,7 +2299,7 @@ window.__eyeReportUrl = "";
     }
     if (!board || !EYE.moves.length) return;
 
-    const rect = board.getBoundingClientRect();
+    const rect = boardRect(board);
     if (rect.width < 40 || rect.height < 40) return;
 
     ensureStyle();
@@ -2437,7 +2532,7 @@ window.__eyeReportUrl = "";
   // Arrows live in viewport coordinates; a scroll or a resize leaves them behind.
   function keepArrowsPlaced() {
     if (!EYE.board || !EYE.moves.length || !EYE.rect) return;
-    const rect = EYE.board.getBoundingClientRect();
+    const rect = boardRect(EYE.board);
     const prev = EYE.rect;
     if (
       Math.abs(rect.left - prev.left) > 1 ||
