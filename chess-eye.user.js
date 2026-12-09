@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.7.3
+// @version      2.7.4
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -171,6 +171,8 @@ window.__eyeReportUrl = "";
     moves: [],
     best: null,
     engine: null,
+    engineName: "",
+    analysisMeta: null,
     status: "boot",
     source: null,
     board: null,
@@ -1589,12 +1591,12 @@ window.__eyeReportUrl = "";
       if (mode === "legit") {
         return [
           { mpv: 14, depth: 9, movetime: 360, clear: true },
-          { mpv: 6, depth: 12, movetime: 580, clear: false },
+          { mpv: 6, depth: 13, movetime: 620, clear: false },
         ];
       }
       return [
         { mpv: 28, depth: 8, movetime: 320, clear: true },
-        { mpv: 4, depth: 14, movetime: 680, clear: false },
+        { mpv: 4, depth: 15, movetime: 750, clear: false },
       ];
     }
     if (mode === "lose") {
@@ -1665,10 +1667,12 @@ window.__eyeReportUrl = "";
       const [jsSource, wasmBuf] = await Promise.all([
         fetchFirst([
           window.__eyeEngine19Url,
+          "https://raw.githubusercontent.com/delmatio/chess-eye-userscript/main/engine19.js",
           "https://unpkg.com/stockfish@19.0.1/bin/stockfish-19-lite-single.js",
         ], false),
         fetchFirst([
           window.__eyeEngine19WasmUrl,
+          "https://raw.githubusercontent.com/delmatio/chess-eye-userscript/main/engine19.wasm",
           "https://unpkg.com/stockfish@19.0.1/bin/stockfish-19-lite-single.wasm",
         ], true),
       ]);
@@ -1707,7 +1711,7 @@ window.__eyeReportUrl = "";
       clearTimeout(this.bootTimer);
       this.bootTimer = setTimeout(() => {
         if (!this.ready && EYE.engine === "sf19") this.fallbackToSf10("sf19 timeout");
-      }, 6000);
+      }, 15000);
       this.worker.postMessage("uci");
       log("sf19 booting", jsSource.length, u8.length);
     },
@@ -1779,6 +1783,11 @@ window.__eyeReportUrl = "";
       if (line === "__eye_ready") {
         this.worker.postMessage("uci");
         this.worker.postMessage("setoption name MultiPV value 6");
+        return;
+      }
+      if (line.startsWith("id name ")) {
+        EYE.engineName = line.slice(8).trim();
+        renderHud();
         return;
       }
       if (line === "uciok") {
@@ -1892,6 +1901,18 @@ window.__eyeReportUrl = "";
 
     emit(list, fen) {
       const sorted = sortByStrength(list);
+      const bestCp = sorted[0] ? cpOf(sorted[0]) : 0;
+      const secondCp = sorted[1] ? cpOf(sorted[1]) : bestCp;
+      EYE.analysisMeta = {
+        fen: fen || EYE.fen || "",
+        engine: EYE.engine || "sf10",
+        count: sorted.length,
+        bestUci: sorted[0] ? sorted[0].uci : "",
+        bestCp,
+        secondCp,
+        bestEp: expectedPoints(sorted[0]),
+        secondEp: sorted[1] ? expectedPoints(sorted[1]) : expectedPoints(sorted[0]),
+      };
       const selected = selectMoves(list, EYE.mode, fen || EYE.fen, EYE.legitLevel);
       if (!selected.length) return;
 
@@ -2273,50 +2294,213 @@ window.__eyeReportUrl = "";
     return `M ${lx} ${y} A ${rr} ${rr} 0 1 0 ${rx} ${y} A ${rr} ${rr} 0 1 0 ${lx} ${y} Z`;
   }
 
-  function classifyMoveBadge(move, index, plans, isCapture) {
-    if (!move) return { kind: "good", bg: "#96bc4b" };
-    if (move.kind === "mate" && move.mate > 0) {
-      return { kind: "brilliant", bg: "#26c2a3" };
-    }
-    if (move.kind === "mate" && move.mate < 0) {
-      return { kind: "blunder", bg: "#ca3431" };
+  function expectedPoints(move) {
+    if (!move) return 0.5;
+    if (move.kind === "mate") return move.mate > 0 ? 1 : 0;
+    const cp = Math.max(-2500, Math.min(2500, cpOf(move)));
+    return 1 / (1 + Math.exp(-0.00368208 * cp));
+  }
+
+  function attackersOf(board, sqIdx, byWhite) {
+    if (!board || sqIdx < 0 || sqIdx > 63) return [];
+    const r0 = Math.floor(sqIdx / 8);
+    const f0 = sqIdx % 8;
+    const vals = [];
+    const isMatch = (ch) => ch && (ch >= "A" && ch <= "Z") === byWhite;
+
+    const pawnR = byWhite ? r0 - 1 : r0 + 1;
+    const pawnCh = byWhite ? "P" : "p";
+    if (pawnR >= 0 && pawnR < 8) {
+      if (f0 - 1 >= 0 && board[pawnR * 8 + f0 - 1] === pawnCh) vals.push(1);
+      if (f0 + 1 < 8 && board[pawnR * 8 + f0 + 1] === pawnCh) vals.push(1);
     }
 
+    const knightCh = byWhite ? "N" : "n";
+    const kOffsets = [
+      [-2, -1], [-2, 1], [-1, -2], [-1, 2],
+      [1, -2], [1, 2], [2, -1], [2, 1],
+    ];
+    for (const [df, dr] of kOffsets) {
+      const f = f0 + df;
+      const r = r0 + dr;
+      if (f >= 0 && f < 8 && r >= 0 && r < 8 && board[r * 8 + f] === knightCh) vals.push(3);
+    }
+
+    const kingCh = byWhite ? "K" : "k";
+    for (let df = -1; df <= 1; df++) {
+      for (let dr = -1; dr <= 1; dr++) {
+        if (!df && !dr) continue;
+        const f = f0 + df;
+        const r = r0 + dr;
+        if (f >= 0 && f < 8 && r >= 0 && r < 8 && board[r * 8 + f] === kingCh) vals.push(100);
+      }
+    }
+
+    const diagDirs = [[1, 1], [1, -1], [-1, 1], [-1, -1]];
+    for (const [df, dr] of diagDirs) {
+      let f = f0 + df;
+      let r = r0 + dr;
+      while (f >= 0 && f < 8 && r >= 0 && r < 8) {
+        const ch = board[r * 8 + f];
+        if (ch) {
+          const low = ch.toLowerCase();
+          if (isMatch(ch) && (low === "b" || low === "q")) {
+            vals.push(PIECE_VALUE[low]);
+          }
+          break;
+        }
+        f += df;
+        r += dr;
+      }
+    }
+
+    const orthoDirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    for (const [df, dr] of orthoDirs) {
+      let f = f0 + df;
+      let r = r0 + dr;
+      while (f >= 0 && f < 8 && r >= 0 && r < 8) {
+        const ch = board[r * 8 + f];
+        if (ch) {
+          const low = ch.toLowerCase();
+          if (isMatch(ch) && (low === "r" || low === "q")) {
+            vals.push(PIECE_VALUE[low]);
+          }
+          break;
+        }
+        f += df;
+        r += dr;
+      }
+    }
+
+    return vals.sort((a, b) => a - b);
+  }
+
+  function isPieceSacrifice(move, fen) {
+    if (!move || typeof move.uci !== "string" || move.uci.length < 4) return false;
+    const parsed = parseFenBoard(fen);
+    if (!parsed || !parsed.board) return false;
+    const fromIdx = squareIndex(move.uci.slice(0, 2));
+    const toIdx = squareIndex(move.uci.slice(2, 4));
+    if (fromIdx < 0 || toIdx < 0) return false;
+    const mover = parsed.board[fromIdx];
+    if (!mover) return false;
+
+    const moverWhite = mover >= "A" && mover <= "Z";
+    const moverType = mover.toLowerCase();
+    const moverVal = PIECE_VALUE[moverType] || 0;
+    const captured = parsed.board[toIdx];
+    const isEp = moverType === "p" && parsed.epSquare === toIdx && !captured;
+    const capturedVal = captured ? PIECE_VALUE[captured.toLowerCase()] || 0 : isEp ? 1 : 0;
+
+    const next = parsed.board.slice();
+    const promo = move.uci[4];
+    const placedChar = promo ? (moverWhite ? promo.toUpperCase() : promo.toLowerCase()) : mover;
+    next[toIdx] = placedChar;
+    next[fromIdx] = null;
+    if (isEp) {
+      const fromRank = Math.floor(fromIdx / 8);
+      const toFile = toIdx % 8;
+      next[fromRank * 8 + toFile] = null;
+    }
+    if (moverType === "k" && Math.abs((toIdx % 8) - (fromIdx % 8)) === 2) {
+      const r0 = Math.floor(fromIdx / 8);
+      if (toIdx % 8 === 6) {
+        next[r0 * 8 + 5] = next[r0 * 8 + 7];
+        next[r0 * 8 + 7] = null;
+      } else if (toIdx % 8 === 2) {
+        next[r0 * 8 + 3] = next[r0 * 8];
+        next[r0 * 8] = null;
+      }
+    }
+
+    // Active sacrifice: moving a non-pawn, non-king piece into an attacked square
+    // for less immediate material than its own value.
+    if (moverVal >= 3 && moverType !== "k" && capturedVal < moverVal) {
+      const enemyAtt = attackersOf(next, toIdx, !moverWhite);
+      if (enemyAtt.length > 0) {
+        const defenders = attackersOf(next, toIdx, moverWhite);
+        if (defenders.length === 0 || enemyAtt[0] < moverVal) return true;
+      }
+    }
+
+    // Passive sacrifice: leaving another non-pawn piece undefended or under lesser attack.
+    for (let idx = 0; idx < 64; idx++) {
+      if (idx === toIdx) continue;
+      const ch = next[idx];
+      if (!ch) continue;
+      const white = ch >= "A" && ch <= "Z";
+      if (white !== moverWhite) continue;
+      const type = ch.toLowerCase();
+      const val = PIECE_VALUE[type] || 0;
+      if (val < 3 || type === "k" || val <= capturedVal) continue;
+      const enemyAtt = attackersOf(next, idx, !moverWhite);
+      if (enemyAtt.length > 0) {
+        const defenders = attackersOf(next, idx, moverWhite);
+        if (defenders.length === 0 || enemyAtt[0] < val) return true;
+      }
+    }
+
+    return false;
+  }
+
+  function classifyMoveBadge(move, index, plans, isCapture, fen) {
+    if (!move) return { kind: "good", bg: "#96bc4b" };
+
+    const activeFen = fen || EYE.fen;
     let bestCp = -Infinity;
     let secondCp = -Infinity;
-    if (Array.isArray(plans)) {
+    let bestEp = -Infinity;
+    let secondEp = -Infinity;
+
+    if (EYE.analysisMeta && EYE.analysisMeta.fen === activeFen && EYE.analysisMeta.count > 0) {
+      bestCp = EYE.analysisMeta.bestCp;
+      secondCp = EYE.analysisMeta.secondCp;
+      bestEp = EYE.analysisMeta.bestEp;
+      secondEp = EYE.analysisMeta.secondEp;
+    } else if (Array.isArray(plans)) {
       for (const p of plans) {
         const v = cpOf(p && p.move);
+        const ep = expectedPoints(p && p.move);
         if (v > bestCp) {
           secondCp = bestCp;
           bestCp = v;
         } else if (v > secondCp) {
           secondCp = v;
         }
+        if (ep > bestEp) {
+          secondEp = bestEp;
+          bestEp = ep;
+        } else if (ep > secondEp) {
+          secondEp = ep;
+        }
       }
     }
-    const cp = cpOf(move);
-    if (!Number.isFinite(bestCp)) bestCp = cp;
-    const loss = Math.max(0, bestCp - cp);
-    const lead = Number.isFinite(secondCp) ? bestCp - secondCp : 0;
 
-    if (loss <= 4 && (lead >= 180 || (isCapture && lead >= 120))) {
+    const cp = cpOf(move);
+    const moveEp = expectedPoints(move);
+    if (!Number.isFinite(bestCp)) bestCp = cp;
+    if (!Number.isFinite(bestEp)) bestEp = moveEp;
+    const epLoss = Math.max(0, bestEp - moveEp);
+    const epLead = Number.isFinite(secondEp) ? Math.max(0, bestEp - secondEp) : 0;
+    const sac = isPieceSacrifice(move, activeFen);
+
+    if (sac && ((move.kind === "mate" && move.mate > 0) || (epLoss <= 0.025 && cp >= -150 && cp <= 850))) {
       return { kind: "brilliant", bg: "#26c2a3" };
     }
-    if (loss > 320 || (move.role === "worst" && loss > 180)) {
+    if ((move.kind === "mate" && move.mate < 0) || epLoss > 0.21 || (move.role === "worst" && epLoss > 0.14)) {
       return { kind: "blunder", bg: "#ca3431" };
     }
-    if (loss > 175 || (EYE.mode === "lose" && (move.role === "heavy" || move.role === "throw") && loss > 120)) {
+    if (epLoss > 0.12 || (EYE.mode === "lose" && (move.role === "heavy" || move.role === "throw") && epLoss > 0.08)) {
       return { kind: "mistake", bg: "#e68a2e" };
     }
-    if (loss > 95) {
+    if (epLoss > 0.05) {
       return { kind: "inaccuracy", bg: "#e5a910" };
     }
-    if (loss <= 4) {
-      return { kind: "best", bg: "#81b64c" };
-    }
-    if (loss <= 25) {
+    if ((epLoss <= 0.005 && epLead >= 0.12) || (epLoss > 0.004 && epLoss <= 0.022)) {
       return { kind: "great", bg: "#5c8bb0" };
+    }
+    if (epLoss <= 0.005) {
+      return { kind: "best", bg: "#81b64c" };
     }
     return { kind: "good", bg: "#96bc4b" };
   }
@@ -2630,7 +2814,7 @@ window.__eyeReportUrl = "";
 
       const bInfo = badgeByIndex.get(index);
       if (bInfo) {
-        const badge = classifyMoveBadge(move, index, plans, isCapture);
+        const badge = classifyMoveBadge(move, index, plans, isCapture, EYE.fen);
         const src = CHESSCOM_BADGES[badge.kind] || CHESSCOM_BADGES.good;
         const size = bInfo.badgeR * 2;
         const badgeAnim = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
@@ -2726,6 +2910,7 @@ window.__eyeReportUrl = "";
   let hudEl = null;
   let hudButtons = {};
   let hudDot = null;
+  let hudEngEl = null;
   let hudPaceEl = null;
   let hudAccEl = null;
   let hudPinBtn = null;
@@ -3194,6 +3379,11 @@ window.__eyeReportUrl = "";
     hudDot.style.cssText = "width:7px;height:7px;border-radius:50%;margin:0 4px 0 3px;flex:none;background:#f59e0b";
     hudEl.appendChild(hudDot);
 
+    hudEngEl = document.createElement("span");
+    hudEngEl.style.cssText = "font:700 9px/1 " + FONT + ";margin:0 3px 0 0;opacity:.88;letter-spacing:.2px;color:#38bdf8";
+    hudEngEl.textContent = "SF";
+    hudEl.appendChild(hudEngEl);
+
     hudPaceEl = document.createElement("span");
     hudPaceEl.style.cssText = "font:700 10px/1 " + FONT + ";margin:0 3px 0 0;min-width:22px;text-align:center;color:#fbbf24";
     hudPaceEl.textContent = "✓";
@@ -3407,6 +3597,11 @@ window.__eyeReportUrl = "";
           : EYE.status === "analysing"
           ? "#fbbf24"
           : "#ef4444";
+    }
+    if (hudEngEl) {
+      hudEngEl.textContent = EYE.engine === "sf19" ? "SF19" : EYE.engine === "sf10" ? "SF10" : "SF";
+      hudEngEl.style.color = EYE.engine === "sf19" ? "#38bdf8" : "#f59e0b";
+      hudEngEl.title = EYE.engineName || (EYE.engine || "stockfish");
     }
   }
 
@@ -3685,6 +3880,8 @@ window.__eyeReportUrl = "";
     humanNaturalness,
     countPieces,
     isAttackedByEnemyPawn,
+    isPieceSacrifice,
+    classifyMoveBadge,
     estimatedLegitAccuracy,
     computeThinkMs,
     cpOf,
