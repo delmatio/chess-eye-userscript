@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.7.1
+// @version      2.7.2
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -2273,24 +2273,52 @@ window.__eyeReportUrl = "";
     return `M ${lx} ${y} A ${rr} ${rr} 0 1 0 ${rx} ${y} A ${rr} ${rr} 0 1 0 ${lx} ${y} Z`;
   }
 
-  function classifyMoveBadge(move, isCapture) {
-    if (move && move.kind === "mate" && move.mate > 0) {
+  function classifyMoveBadge(move, index, plans, isCapture) {
+    if (!move) return { kind: "good", bg: "#96bc4b" };
+    if (move.kind === "mate" && move.mate > 0) {
       return { kind: "brilliant", bg: "#26c2a3" };
     }
-    if (EYE.mode === "lose") {
-      return move && move.role === "worst"
-        ? { kind: "blunder", bg: "#ca3431" }
-        : { kind: "mistake", bg: "#e68a2e" };
+    if (move.kind === "mate" && move.mate < 0) {
+      return { kind: "blunder", bg: "#ca3431" };
     }
-    if (EYE.mode === "legit") {
-      if ((move && move.role === "ref") || EYE.legitLevel === "strong" || isCapture) {
-        return EYE.legitLevel === "strong" || isCapture
-          ? { kind: "best", bg: "#81b64c" }
-          : { kind: "great", bg: "#5c8bb0" };
+
+    let bestCp = -Infinity;
+    let secondCp = -Infinity;
+    if (Array.isArray(plans)) {
+      for (const p of plans) {
+        const v = cpOf(p && p.move);
+        if (v > bestCp) {
+          secondCp = bestCp;
+          bestCp = v;
+        } else if (v > secondCp) {
+          secondCp = v;
+        }
       }
-      return { kind: "good", bg: "#96bc4b" };
     }
-    return { kind: "best", bg: "#81b64c" };
+    const cp = cpOf(move);
+    if (!Number.isFinite(bestCp)) bestCp = cp;
+    const loss = Math.max(0, bestCp - cp);
+    const lead = Number.isFinite(secondCp) ? bestCp - secondCp : 0;
+
+    if (loss <= 4 && (lead >= 180 || (isCapture && lead >= 120))) {
+      return { kind: "brilliant", bg: "#26c2a3" };
+    }
+    if (loss > 320 || (move.role === "worst" && loss > 180)) {
+      return { kind: "blunder", bg: "#ca3431" };
+    }
+    if (loss > 175 || (EYE.mode === "lose" && (move.role === "heavy" || move.role === "throw") && loss > 120)) {
+      return { kind: "mistake", bg: "#e68a2e" };
+    }
+    if (loss > 95) {
+      return { kind: "inaccuracy", bg: "#e5a910" };
+    }
+    if (loss <= 4) {
+      return { kind: "best", bg: "#81b64c" };
+    }
+    if (loss <= 25) {
+      return { kind: "great", bg: "#5c8bb0" };
+    }
+    return { kind: "good", bg: "#96bc4b" };
   }
 
   function badgeGlyphPath(kind, cx, cy, r) {
@@ -2336,6 +2364,23 @@ window.__eyeReportUrl = "";
         d: part(cx - r * 0.2) + " " + part(cx + r * 0.2),
         fill: "#ffffff",
         stroke: "none",
+      };
+    }
+    if (kind === "inaccuracy") {
+      const qx = cx - r * 0.2;
+      const ex = cx + r * 0.28;
+      return {
+        d: [
+          `M ${f(qx - r * 0.16)} ${f(cy - r * 0.2)} C ${f(qx - r * 0.16)} ${f(cy - r * 0.46)} ${f(qx + r * 0.18)} ${f(cy - r * 0.46)} ${f(qx + r * 0.18)} ${f(cy - r * 0.18)} C ${f(qx + r * 0.18)} ${f(cy - r * 0.02)} ${f(qx)} ${f(cy - r * 0.02)} ${f(qx)} ${f(cy + r * 0.12)}`,
+          `M ${f(qx)} ${f(cy + r * 0.36)} L ${f(qx)} ${f(cy + r * 0.37)}`,
+          `M ${f(ex)} ${f(cy - r * 0.38)} L ${f(ex)} ${f(cy + r * 0.12)}`,
+          `M ${f(ex)} ${f(cy + r * 0.36)} L ${f(ex)} ${f(cy + r * 0.37)}`,
+        ].join(" "),
+        fill: "none",
+        stroke: "#ffffff",
+        strokeWidth: f(Math.max(1.3, r * 0.17)),
+        lineCap: "round",
+        lineJoin: "round",
       };
     }
     if (kind === "mistake") {
@@ -2481,13 +2526,35 @@ window.__eyeReportUrl = "";
 
     const avoidBoxes = [];
     const badgeByIndex = new Map();
+    const placedBadges = [];
     for (const plan of plans) {
       const { move, index, cell } = plan;
       const isPrimary = move.picked || (!move.role && index === 0);
-      if (!isPrimary) continue;
-      const badgeR = Math.max(7, cell * 0.175);
-      const bx = Math.min(rect.width - badgeR - 2, (plan.toCol + 1) * cell - badgeR * 0.35);
-      const by = Math.max(badgeR + 2, plan.toRow * cell + badgeR * 0.35);
+      const badgeR = Math.max(isPrimary ? 7.5 : 6.5, cell * (isPrimary ? 0.18 : 0.155));
+      const clampBx = (x) => Math.min(rect.width - badgeR - 2, Math.max(badgeR + 2, x));
+      const clampBy = (y) => Math.min(rect.height - badgeR - 2, Math.max(badgeR + 2, y));
+      const rightX = clampBx((plan.toCol + 1) * cell - badgeR * 0.35);
+      const topY = clampBy(plan.toRow * cell + badgeR * 0.35);
+      const leftX = clampBx(plan.toCol * cell + badgeR * 0.35);
+      const midY = clampBy(plan.toRow * cell + cell * 0.5);
+      const spots = [
+        [rightX, topY],
+        [leftX, topY],
+        [rightX, midY],
+        [leftX, midY],
+      ];
+      let chosen = spots[0];
+      for (const [cx, cy] of spots) {
+        const hit = placedBadges.some(
+          (b) => Math.hypot(b.x - cx, b.y - cy) < b.r + badgeR + 2
+        );
+        if (!hit) {
+          chosen = [cx, cy];
+          break;
+        }
+      }
+      const [bx, by] = chosen;
+      placedBadges.push({ x: bx, y: by, r: badgeR });
       badgeByIndex.set(index, { bx, by, badgeR });
       avoidBoxes.push({ x: bx, y: by, w: badgeR * 2 + 4, h: badgeR * 2 + 4 });
     }
@@ -2530,7 +2597,7 @@ window.__eyeReportUrl = "";
       defs.appendChild(grad);
 
       const g = document.createElementNS(ns, "g");
-      const isCapture = isPrimary ? isMoveCapture(move, EYE.fen) : false;
+      const isCapture = isMoveCapture(move, EYE.fen);
 
       if (isPrimary) {
         const isHot = isCapture || (move.kind === "mate" && move.mate > 0);
@@ -2652,34 +2719,35 @@ window.__eyeReportUrl = "";
         g.appendChild(mateRing);
       }
 
-      if (isPrimary) {
-        const bInfo = badgeByIndex.get(index);
-        if (bInfo) {
-          const badge = classifyMoveBadge(move, isCapture);
-          const badgeAnim = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
+      const bInfo = badgeByIndex.get(index);
+      if (bInfo) {
+        const badge = classifyMoveBadge(move, index, plans, isCapture);
+        const badgeAnim = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
 
-          const badgeCircle = document.createElementNS(ns, "circle");
-          badgeCircle.setAttribute("data-role", "eye-badge");
-          badgeCircle.setAttribute("cx", bInfo.bx.toFixed(1));
-          badgeCircle.setAttribute("cy", bInfo.by.toFixed(1));
-          badgeCircle.setAttribute("r", bInfo.badgeR.toFixed(1));
-          badgeCircle.setAttribute("fill", badge.bg);
-          badgeCircle.setAttribute("stroke", "#ffffff");
-          badgeCircle.setAttribute("stroke-width", "1.5");
-          badgeCircle.style.cssText = `filter:drop-shadow(0 1px 2.5px rgba(0,0,0,.45));${badgeAnim}`;
-          badgeOverlayGroup.appendChild(badgeCircle);
+        const badgeCircle = document.createElementNS(ns, "circle");
+        badgeCircle.setAttribute("data-role", "eye-badge");
+        badgeCircle.setAttribute("data-badge", badge.kind);
+        badgeCircle.setAttribute("cx", bInfo.bx.toFixed(1));
+        badgeCircle.setAttribute("cy", bInfo.by.toFixed(1));
+        badgeCircle.setAttribute("r", bInfo.badgeR.toFixed(1));
+        badgeCircle.setAttribute("fill", badge.bg);
+        badgeCircle.setAttribute("stroke", "#ffffff");
+        badgeCircle.setAttribute("stroke-width", isPrimary ? "1.5" : "1.3");
+        if (!isPrimary) badgeCircle.setAttribute("opacity", "0.94");
+        badgeCircle.style.cssText = `filter:drop-shadow(0 1px 2.5px rgba(0,0,0,.45));${badgeAnim}`;
+        badgeOverlayGroup.appendChild(badgeCircle);
 
-          const glyphSpec = badgeGlyphPath(badge.kind, bInfo.bx, bInfo.by, bInfo.badgeR);
-          const glyph = document.createElementNS(ns, "path");
-          glyph.setAttribute("d", glyphSpec.d);
-          glyph.setAttribute("fill", glyphSpec.fill);
-          glyph.setAttribute("stroke", glyphSpec.stroke);
-          if (glyphSpec.strokeWidth) glyph.setAttribute("stroke-width", glyphSpec.strokeWidth);
-          if (glyphSpec.lineCap) glyph.setAttribute("stroke-linecap", glyphSpec.lineCap);
-          if (glyphSpec.lineJoin) glyph.setAttribute("stroke-linejoin", glyphSpec.lineJoin);
-          glyph.style.cssText = badgeAnim;
-          badgeOverlayGroup.appendChild(glyph);
-        }
+        const glyphSpec = badgeGlyphPath(badge.kind, bInfo.bx, bInfo.by, bInfo.badgeR);
+        const glyph = document.createElementNS(ns, "path");
+        glyph.setAttribute("d", glyphSpec.d);
+        glyph.setAttribute("fill", glyphSpec.fill);
+        glyph.setAttribute("stroke", glyphSpec.stroke);
+        if (glyphSpec.strokeWidth) glyph.setAttribute("stroke-width", glyphSpec.strokeWidth);
+        if (glyphSpec.lineCap) glyph.setAttribute("stroke-linecap", glyphSpec.lineCap);
+        if (glyphSpec.lineJoin) glyph.setAttribute("stroke-linejoin", glyphSpec.lineJoin);
+        if (!isPrimary) glyph.setAttribute("opacity", "0.94");
+        glyph.style.cssText = badgeAnim;
+        badgeOverlayGroup.appendChild(glyph);
       }
 
       // Eval chip: dark Chess.com-style frosted pill directly beneath the move, above all arrows.
