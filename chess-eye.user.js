@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.7.4
+// @version      2.7.5
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -2451,13 +2451,16 @@ window.__eyeReportUrl = "";
     let secondCp = -Infinity;
     let bestEp = -Infinity;
     let secondEp = -Infinity;
+    let hasAlt = false;
 
     if (EYE.analysisMeta && EYE.analysisMeta.fen === activeFen && EYE.analysisMeta.count > 0) {
       bestCp = EYE.analysisMeta.bestCp;
       secondCp = EYE.analysisMeta.secondCp;
       bestEp = EYE.analysisMeta.bestEp;
       secondEp = EYE.analysisMeta.secondEp;
+      hasAlt = EYE.analysisMeta.count >= 2;
     } else if (Array.isArray(plans)) {
+      hasAlt = plans.length >= 2;
       for (const p of plans) {
         const v = cpOf(p && p.move);
         const ep = expectedPoints(p && p.move);
@@ -2480,8 +2483,9 @@ window.__eyeReportUrl = "";
     const moveEp = expectedPoints(move);
     if (!Number.isFinite(bestCp)) bestCp = cp;
     if (!Number.isFinite(bestEp)) bestEp = moveEp;
+    if (!Number.isFinite(secondEp)) secondEp = bestEp;
     const epLoss = Math.max(0, bestEp - moveEp);
-    const epLead = Number.isFinite(secondEp) ? Math.max(0, bestEp - secondEp) : 0;
+    const epLead = Math.max(0, bestEp - secondEp);
     const sac = isPieceSacrifice(move, activeFen);
 
     if (sac && ((move.kind === "mate" && move.mate > 0) || (epLoss <= 0.025 && cp >= -150 && cp <= 850))) {
@@ -2493,10 +2497,10 @@ window.__eyeReportUrl = "";
     if (epLoss > 0.12 || (EYE.mode === "lose" && (move.role === "heavy" || move.role === "throw") && epLoss > 0.08)) {
       return { kind: "mistake", bg: "#e68a2e" };
     }
-    if (epLoss > 0.05) {
+    if (epLoss > 0.055) {
       return { kind: "inaccuracy", bg: "#e5a910" };
     }
-    if ((epLoss <= 0.005 && epLead >= 0.12) || (epLoss > 0.004 && epLoss <= 0.022)) {
+    if (epLoss <= 0.003 && hasAlt && epLead >= 0.2 && secondEp < 0.85) {
       return { kind: "great", bg: "#5c8bb0" };
     }
     if (epLoss <= 0.005) {
