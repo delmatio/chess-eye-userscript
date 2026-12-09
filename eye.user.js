@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.7.7
+// @version      2.7.8
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -2375,6 +2375,14 @@ window.__eyeReportUrl = "";
     return vals.sort((a, b) => a - b);
   }
 
+  function findKing(board, isWhite) {
+    const k = isWhite ? "K" : "k";
+    for (let i = 0; i < 64; i++) {
+      if (board[i] === k) return i;
+    }
+    return -1;
+  }
+
   function isPieceSacrifice(move, fen) {
     if (!move || typeof move.uci !== "string" || move.uci.length < 4) return false;
     const parsed = parseFenBoard(fen);
@@ -2386,6 +2394,10 @@ window.__eyeReportUrl = "";
     if (!mover) return false;
 
     const moverWhite = mover >= "A" && mover <= "Z";
+    const friendlyKingIdx = findKing(parsed.board, moverWhite);
+    const wasInCheck = friendlyKingIdx >= 0 && attackersOf(parsed.board, friendlyKingIdx, !moverWhite).length > 0;
+    if (wasInCheck) return false;
+
     const moverType = mover.toLowerCase();
     const moverVal = PIECE_VALUE[moverType] || 0;
     const captured = parsed.board[toIdx];
@@ -2413,17 +2425,33 @@ window.__eyeReportUrl = "";
       }
     }
 
+    const enemyKingIdx = findKing(next, !moverWhite);
+    const enemyInCheck = enemyKingIdx >= 0 && attackersOf(next, enemyKingIdx, moverWhite).length > 0;
+
+    const isCleanSac = (sq, val) => {
+      const rawAtt = attackersOf(next, sq, !moverWhite);
+      if (!rawAtt.length) return false;
+      const rawDef = attackersOf(next, sq, moverWhite);
+      const effDef = rawDef.length === 1 && rawDef[0] === 100 && rawAtt.length >= 2 ? [] : rawDef;
+      const enemyAtt = effDef.length > 0 ? rawAtt.filter((v) => v < 100) : rawAtt;
+      if (!enemyAtt.length) return false;
+      if (effDef.length === 0) return val - capturedVal >= 2;
+      return val - capturedVal - enemyAtt[0] >= 2;
+    };
+
     // Active sacrifice: moving a non-pawn, non-king piece into an attacked square
     // for less immediate material than its own value.
     if (moverVal >= 3 && moverType !== "k" && capturedVal < moverVal) {
-      const enemyAtt = attackersOf(next, toIdx, !moverWhite);
-      if (enemyAtt.length > 0) {
-        const defenders = attackersOf(next, toIdx, moverWhite);
-        if (defenders.length === 0 || enemyAtt[0] < moverVal) return true;
-      }
+      if (isCleanSac(toIdx, moverVal)) return true;
     }
 
-    // Passive sacrifice: leaving another non-pawn piece undefended or under lesser attack.
+    // Passive sacrifice: leaving another non-pawn piece undefended or under lesser attack
+    // when opponent is not in check and can actually capture it.
+    if (enemyInCheck) return false;
+    const prevAtt = attackersOf(parsed.board, fromIdx, !moverWhite);
+    const prevDef = attackersOf(parsed.board, fromIdx, moverWhite);
+    const moverWasThreatened = prevAtt.length > 0 && (prevDef.length === 0 || prevAtt[0] < moverVal);
+
     for (let idx = 0; idx < 64; idx++) {
       if (idx === toIdx) continue;
       const ch = next[idx];
@@ -2432,12 +2460,9 @@ window.__eyeReportUrl = "";
       if (white !== moverWhite) continue;
       const type = ch.toLowerCase();
       const val = PIECE_VALUE[type] || 0;
-      if (val < 3 || type === "k" || val <= capturedVal) continue;
-      const enemyAtt = attackersOf(next, idx, !moverWhite);
-      if (enemyAtt.length > 0) {
-        const defenders = attackersOf(next, idx, moverWhite);
-        if (defenders.length === 0 || enemyAtt[0] < val) return true;
-      }
+      if (val < 3 || type === "k" || val - capturedVal < 2) continue;
+      if (moverWasThreatened && moverVal > val) continue;
+      if (isCleanSac(idx, val)) return true;
     }
 
     return false;
@@ -2535,7 +2560,10 @@ window.__eyeReportUrl = "";
 
     const sac = isPieceSacrifice(move, activeFen);
 
-    if (sac && ((move.kind === "mate" && move.mate > 0) || (epLoss <= 0.025 && cp >= -150 && cp <= 850))) {
+    const isMateIn1 = move.kind === "mate" && move.mate === 1;
+    const notAlreadyWon = secondEp < 0.78 && (move.kind === "mate" || cp <= 700);
+    const isMeaningfulSac = epLoss <= 0.015 && hasAlt && (epLead >= 0.05 || (move.kind === "mate" && move.mate > 1));
+    if (sac && !isMateIn1 && notAlreadyWon && isMeaningfulSac && cp >= -150) {
       return { kind: "brilliant", bg: "#26c2a3" };
     }
     if ((move.kind === "mate" && move.mate < 0) || epLoss > 0.21 || (move.role === "worst" && epLoss > 0.14)) {
