@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.7.0
+// @version      2.7.1
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -2159,8 +2159,8 @@ window.__eyeReportUrl = "";
 
     const tail = { x: from.x + startUx * cell * 0.12, y: from.y + startUy * cell * 0.12 };
     const tip = { x: to.x - endUx * cell * 0.03, y: to.y - endUy * cell * 0.03 };
-    const headLen = Math.min(cell * 0.185, length * 0.30);
-    const half = Math.min(cell * 0.10, length * 0.185);
+    const headLen = Math.min(cell * 0.215, length * 0.32);
+    const half = Math.min(cell * 0.125, length * 0.20);
     const endPx = -endUy;
     const endPy = endUx;
     const baseX = tip.x - endUx * headLen;
@@ -2194,7 +2194,7 @@ window.__eyeReportUrl = "";
     const midPy = tDx / tLen;
 
     const isPrimary = move.picked || (!move.role && index === 0);
-    const width = Math.max(isPrimary ? 2.6 : 2.0, cell * (isPrimary ? 0.044 : 0.032));
+    const width = Math.max(isPrimary ? 3.8 : 2.8, cell * (isPrimary ? 0.064 : 0.048));
     const shaftD = ctrl
       ? `M ${tail.x.toFixed(1)} ${tail.y.toFixed(1)} Q ${ctrl.x.toFixed(1)} ${ctrl.y.toFixed(1)} ${shaftEnd.x.toFixed(1)} ${shaftEnd.y.toFixed(1)}`
       : `M ${tail.x.toFixed(1)} ${tail.y.toFixed(1)} L ${shaftEnd.x.toFixed(1)} ${shaftEnd.y.toFixed(1)}`;
@@ -2387,26 +2387,28 @@ window.__eyeReportUrl = "";
     const clampX = (x) => Math.min(maxX, Math.max(minX, x));
     const clampY = (y) => Math.min(maxY, Math.max(minY, y));
 
-    const candidates = [];
-    const anchorIndices = [4, 5, 3, 6, 2];
-    const offsets = [0.54, -0.54, 0.76, -0.76, 0.96, -0.96];
-    for (const si of anchorIndices) {
+    const targetX = clampX(plan.to.x);
+    const targetY = clampY(plan.to.y + cell * 0.36);
+
+    const candidates = [
+      [targetX, targetY],
+      [targetX, clampY(plan.to.y + cell * 0.56)],
+      [targetX, clampY(targetY + chipH + 4)],
+      [targetX, clampY(targetY - chipH - 4)],
+      [clampX(plan.to.x - cell * 0.34), targetY],
+      [clampX(plan.to.x + cell * 0.34), targetY],
+      [targetX, clampY(plan.to.y + cell * 0.18)],
+      [targetX, clampY(plan.to.y - cell * 0.36)],
+    ];
+
+    for (const si of [6, 5, 4]) {
       const anchor = plan.samples[si] || plan.mid;
-      for (const mult of offsets) {
+      for (const mult of [0.54, -0.54, 0.78, -0.78]) {
         candidates.push([clampX(anchor.x + plan.midPx * cell * mult), clampY(anchor.y + plan.midPy * cell * mult)]);
       }
     }
-    candidates.push([clampX(plan.mid.x), clampY(plan.mid.y)]);
 
-    // Also add vertical nudges around the first primary spot as escape hatches.
-    const primaryX = clampX(plan.mid.x + plan.midPx * cell * 0.56);
-    const primaryY = clampY(plan.mid.y + plan.midPy * cell * 0.56);
-    for (let k = 1; k <= 3; k++) {
-      candidates.push([primaryX, clampY(primaryY + k * (chipH + 5))]);
-      candidates.push([primaryX, clampY(primaryY - k * (chipH + 5))]);
-    }
-
-    let bestPos = { x: primaryX, y: primaryY };
+    let bestPos = { x: targetX, y: targetY };
     let bestScore = Infinity;
 
     for (const [cx, cy] of candidates) {
@@ -2419,21 +2421,20 @@ window.__eyeReportUrl = "";
           (b) => Math.abs(b.x - cx) < (b.w + chipW) / 2 + 3 && Math.abs(b.y - cy) < (b.h + chipH) / 2 + 3
         );
       let arrowPenalty = 0;
-      const pad = cell * 0.17;
+      const pad = cell * 0.14;
       for (const other of plans) {
+        if (other.index === plan.index) continue;
         let hits = 0;
         for (const pt of other.samples) {
           if (Math.abs(pt.x - cx) < chipW / 2 + pad && Math.abs(pt.y - cy) < chipH / 2 + pad) {
             hits++;
           }
         }
-        if (hits) arrowPenalty += hits * (other.index === plan.index ? 180 : 560);
+        if (hits) arrowPenalty += hits * 140;
       }
 
-      const distMid = Math.hypot(cx - plan.straightMid.x, cy - plan.straightMid.y);
-      const rangePenalty = distMid > cell * 1.28 ? 5000 + (distMid - cell * 1.28) * 40 : 0;
-      const total =
-        (chipClash ? 50000 : 0) + (badgeClash ? 12000 : 0) + arrowPenalty + rangePenalty + distMid * 0.9;
+      const distUnder = Math.hypot(cx - targetX, cy - targetY);
+      const total = (chipClash ? 50000 : 0) + (badgeClash ? 12000 : 0) + arrowPenalty + distUnder * 4.5;
 
       if (total < bestScore) {
         bestScore = total;
@@ -2492,6 +2493,7 @@ window.__eyeReportUrl = "";
     }
 
     const placed = [];
+    const chipsGroup = document.createElementNS(ns, "g");
     const badgeOverlayGroup = document.createElementNS(ns, "g");
 
     for (const plan of plans) {
@@ -2577,7 +2579,7 @@ window.__eyeReportUrl = "";
         const originDot = document.createElementNS(ns, "circle");
         originDot.setAttribute("cx", plan.from.x.toFixed(1));
         originDot.setAttribute("cy", plan.from.y.toFixed(1));
-        originDot.setAttribute("r", Math.max(2.6, cell * 0.06).toFixed(1));
+        originDot.setAttribute("r", Math.max(3.2, cell * 0.072).toFixed(1));
         originDot.setAttribute("fill", pal.to);
         originDot.setAttribute("stroke", "#ffffff");
         originDot.setAttribute("stroke-width", "1.1");
@@ -2585,7 +2587,7 @@ window.__eyeReportUrl = "";
         g.appendChild(originDot);
       }
 
-      // Slim contrast casing so razor-thin arrows stay legible on both light and dark squares.
+      // Slim contrast casing so clean arrows stay legible on both light and dark squares.
       const casingGroup = document.createElementNS(ns, "g");
       casingGroup.setAttribute("opacity", isPrimary ? "0.26" : "0.18");
 
@@ -2593,7 +2595,7 @@ window.__eyeReportUrl = "";
       casing.setAttribute("d", plan.shaftD);
       casing.setAttribute("fill", "none");
       casing.setAttribute("stroke", "#0b1220");
-      casing.setAttribute("stroke-width", (plan.width + 2.2).toFixed(1));
+      casing.setAttribute("stroke-width", (plan.width + 2.4).toFixed(1));
       casing.setAttribute("stroke-linecap", "round");
       casing.style.cssText = [
         `stroke-dasharray:${plan.shaftLen.toFixed(1)}`,
@@ -2606,7 +2608,7 @@ window.__eyeReportUrl = "";
       headCasing.setAttribute("d", plan.headD);
       headCasing.setAttribute("fill", "#0b1220");
       headCasing.setAttribute("stroke", "#0b1220");
-      headCasing.setAttribute("stroke-width", "2.2");
+      headCasing.setAttribute("stroke-width", "2.4");
       headCasing.setAttribute("stroke-linejoin", "round");
       headCasing.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
       casingGroup.appendChild(headCasing);
@@ -2680,11 +2682,11 @@ window.__eyeReportUrl = "";
         }
       }
 
-      // Eval chip: dark Chess.com-style frosted pill, placed without covering badges, chips or arrows.
+      // Eval chip: dark Chess.com-style frosted pill directly beneath the move, above all arrows.
       const raw = typeof move.score === "number" ? move.score : 0;
       const shown = Math.abs(raw) < 0.05 ? 0 : raw;
       const value = move.kind === "mate" ? `#${move.mate}` : `${shown > 0 ? "+" : ""}${shown.toFixed(1)}`;
-      const fontSize = Math.round(cell * 0.185);
+      const fontSize = Math.round(cell * 0.195);
       const chipH = Math.round(fontSize * 1.56);
       const chipW = Math.round(value.length * fontSize * 0.6) + Math.round(fontSize * 0.84);
       const rx = chipH / 2;
@@ -2700,18 +2702,18 @@ window.__eyeReportUrl = "";
       plate.setAttribute("width", String(chipW));
       plate.setAttribute("height", String(chipH));
       plate.setAttribute("rx", String(rx));
-      plate.setAttribute("fill", isPrimary ? "rgba(22,24,29,.92)" : "rgba(18,20,25,.80)");
+      plate.setAttribute("fill", isPrimary ? "rgba(20,22,28,.94)" : "rgba(20,22,28,.86)");
       plate.setAttribute("stroke", pal.to);
       plate.setAttribute("stroke-width", isPrimary ? "1.3" : "1.0");
-      plate.setAttribute("stroke-opacity", String(isPrimary ? 0.9 : isMuted ? 0.5 : 0.72));
+      plate.setAttribute("stroke-opacity", String(isPrimary ? 0.95 : isMuted ? 0.68 : 0.8));
       plate.style.cssText = chipIn;
-      g.appendChild(plate);
+      chipsGroup.appendChild(plate);
 
       const label = document.createElementNS(ns, "text");
       label.setAttribute("x", String(pos.x.toFixed(1)));
       label.setAttribute("y", String(pos.y.toFixed(1)));
       label.setAttribute("fill", pal.text);
-      label.setAttribute("fill-opacity", String(isPrimary ? 1 : isMuted ? 0.75 : 0.92));
+      label.setAttribute("fill-opacity", String(isPrimary ? 1 : 0.92));
       label.setAttribute("font-size", String(fontSize));
       label.setAttribute("font-weight", "700");
       label.setAttribute("font-family", FONT);
@@ -2719,11 +2721,12 @@ window.__eyeReportUrl = "";
       label.setAttribute("dominant-baseline", "central");
       label.textContent = value;
       label.style.cssText = chipIn;
-      g.appendChild(label);
+      chipsGroup.appendChild(label);
 
       svg.appendChild(g);
     }
 
+    svg.appendChild(chipsGroup);
     svg.appendChild(badgeOverlayGroup);
     root.appendChild(svg);
     EYE.rect = { left: rect.left, top: rect.top, width: rect.width };
