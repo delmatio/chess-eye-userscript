@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.7.9
+// @version      2.7.10
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -288,7 +288,59 @@ window.__eyeReportUrl = "";
     }
   }
 
+  const SYNTHETIC_PTR_ID = 9001;
+  let syntheticCaptureId = null;
+  let capturePatched = false;
+
+  function fenKey(fen) {
+    if (!fen || typeof fen !== "string") return "";
+    const parts = fen.trim().split(/\s+/);
+    return parts.length >= 2 ? parts[0] + " " + parts[1] : parts[0] || "";
+  }
+
+  function ensurePointerCaptureGuard() {
+    if (capturePatched) return;
+    capturePatched = true;
+    try {
+      const El = typeof Element !== "undefined" ? Element : typeof window !== "undefined" ? window.Element : undefined;
+      if (!El || !El.prototype) return;
+      const proto = El.prototype;
+      const origSet = proto.setPointerCapture;
+      const origRel = proto.releasePointerCapture;
+      const origHas = proto.hasPointerCapture;
+      if (typeof origSet === "function") {
+        proto.setPointerCapture = function (id) {
+          if (syntheticCaptureId !== null && id === syntheticCaptureId) {
+            this.__eyeCapturedId = id;
+            return;
+          }
+          return origSet.apply(this, arguments);
+        };
+      }
+      if (typeof origRel === "function") {
+        proto.releasePointerCapture = function (id) {
+          if (syntheticCaptureId !== null && id === syntheticCaptureId) {
+            if (this.__eyeCapturedId === id) this.__eyeCapturedId = null;
+            return;
+          }
+          return origRel.apply(this, arguments);
+        };
+      }
+      if (typeof origHas === "function") {
+        proto.hasPointerCapture = function (id) {
+          if (syntheticCaptureId !== null && id === syntheticCaptureId) {
+            return this.__eyeCapturedId === id;
+          }
+          return origHas.apply(this, arguments);
+        };
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
   function clearAutoPlayTimer() {
+    syntheticCaptureId = null;
     if (autoPlayTimer) {
       clearTimeout(autoPlayTimer);
       autoPlayTimer = 0;
@@ -299,15 +351,21 @@ window.__eyeReportUrl = "";
     }
   }
 
+  function isEyeEl(node) {
+    let cur = node;
+    let depth = 0;
+    while (cur && depth++ < 6) {
+      if (cur.id && String(cur.id).startsWith("__eye_")) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
   function pickBoardTarget(x, y, board) {
     try {
       if (typeof document.elementFromPoint === "function") {
         const hit = document.elementFromPoint(x, y);
-        if (hit && (!hit.id || !String(hit.id).startsWith("__eye_"))) {
-          if (hit === board || (board && typeof board.contains === "function" && board.contains(hit))) {
-            return hit;
-          }
-        }
+        if (hit && !isEyeEl(hit)) return hit;
       }
     } catch (_) {
       /* ignore */
@@ -315,37 +373,66 @@ window.__eyeReportUrl = "";
     return board;
   }
 
-  function dispatchBoardPointer(el, phase, x, y) {
-    if (!el || typeof el.dispatchEvent !== "function") return;
-    const isDown = phase === "down";
-    const isMove = phase === "move";
-    const buttons = isDown || isMove ? 1 : 0;
-    const pName = isDown ? "pointerdown" : isMove ? "pointermove" : phase === "up" ? "pointerup" : "";
-    const mName = isDown ? "mousedown" : isMove ? "mousemove" : phase === "up" ? "mouseup" : "click";
-    const base = {
+  function buildEventBase(x, y, button, buttons, detail) {
+    const view =
+      typeof document !== "undefined" && document.defaultView
+        ? document.defaultView
+        : typeof window !== "undefined"
+        ? window
+        : undefined;
+    return {
       bubbles: true,
       cancelable: true,
       composed: true,
-      view: typeof window !== "undefined" ? window : undefined,
+      view,
       clientX: x,
       clientY: y,
       screenX: x,
       screenY: y,
-      button: 0,
+      button,
       buttons,
+      detail: detail || 0,
     };
+  }
+
+  function firePointer(el, type, x, y, button, buttons, pressure) {
+    if (!el || typeof el.dispatchEvent !== "function") return;
+    const base = buildEventBase(x, y, button, buttons, button === 0 ? 1 : 0);
+    if (type === "pointerenter") base.bubbles = false;
     try {
-      if (pName && typeof PointerEvent === "function") {
-        el.dispatchEvent(new PointerEvent(pName, Object.assign({ pointerId: 1, pointerType: "mouse", isPrimary: true }, base)));
+      if (typeof PointerEvent === "function") {
+        el.dispatchEvent(
+          new PointerEvent(
+            type,
+            Object.assign(
+              {
+                pointerId: SYNTHETIC_PTR_ID,
+                pointerType: "mouse",
+                isPrimary: true,
+                width: 1,
+                height: 1,
+                pressure: pressure || 0,
+              },
+              base
+            )
+          )
+        );
+      } else {
+        el.dispatchEvent(Object.assign({ type, pointerId: SYNTHETIC_PTR_ID }, base));
       }
     } catch (_) {
       /* ignore */
     }
+  }
+
+  function fireMouse(el, type, x, y, button, buttons, detail) {
+    if (!el || typeof el.dispatchEvent !== "function") return;
+    const base = buildEventBase(x, y, button, buttons, detail);
     try {
       if (typeof MouseEvent === "function") {
-        el.dispatchEvent(new MouseEvent(mName, base));
+        el.dispatchEvent(new MouseEvent(type, base));
       } else {
-        el.dispatchEvent(Object.assign({ type: mName }, base));
+        el.dispatchEvent(Object.assign({ type }, base));
       }
     } catch (_) {
       /* ignore */
@@ -371,7 +458,7 @@ window.__eyeReportUrl = "";
         if (list && list.length) {
           const btn = list[0];
           if (typeof btn.click === "function") btn.click();
-          else dispatchBoardPointer(btn, "click", 0, 0);
+          else fireMouse(btn, "click", 0, 0, 0, 0, 1);
           return true;
         }
       } catch (_) {
@@ -390,6 +477,7 @@ window.__eyeReportUrl = "";
     const to = uci.slice(2, 4);
     const promo = uci[4] || "";
 
+    // Stage 0: Chess.com direct controller API.
     try {
       const ctrl =
         board.game
@@ -425,49 +513,138 @@ window.__eyeReportUrl = "";
     const pFrom = squareCenter(from, rect, EYE.flipped);
     const pTo = squareCenter(to, rect, EYE.flipped);
     const moverCh = expectedFen && typeof expectedFen === "string" ? expectedFen.split(" ")[1] || EYE.turn : EYE.turn;
+    const expectedKey = fenKey(expectedFen);
     const pushTimer = (fn, ms) => {
       const id = setTimeout(fn, ms);
       autoPlayStepTimers.push(id);
     };
+    const isStillUnchanged = () => {
+      if (!EYE.autoPlay) return false;
+      const cur = scanOnce();
+      return Boolean(cur && (!expectedKey || fenKey(cur.fen) === expectedKey));
+    };
 
-    const downTarget = pickBoardTarget(pFrom.x, pFrom.y, board);
-    dispatchBoardPointer(downTarget, "down", pFrom.x, pFrom.y);
+    ensurePointerCaptureGuard();
+    syntheticCaptureId = SYNTHETIC_PTR_ID;
+
+    // Stage 1: Pure W3C PointerEvent click-to-move (from -> to), works on canvas/React boards.
+    const tFrom = pickBoardTarget(pFrom.x, pFrom.y, board);
+    firePointer(tFrom, "pointerover", pFrom.x, pFrom.y, -1, 0, 0);
+    firePointer(tFrom, "pointermove", pFrom.x, pFrom.y, -1, 0, 0);
+    firePointer(tFrom, "pointerdown", pFrom.x, pFrom.y, 0, 1, 0.5);
+    firePointer(tFrom, "pointerup", pFrom.x, pFrom.y, 0, 0, 0);
+    fireMouse(tFrom, "click", pFrom.x, pFrom.y, 0, 0, 1);
 
     pushTimer(() => {
-      if (!EYE.autoPlay) return;
-      const midX = (pFrom.x + pTo.x) / 2;
-      const midY = (pFrom.y + pTo.y) / 2;
-      dispatchBoardPointer(board, "move", midX, midY);
-      dispatchBoardPointer(pickBoardTarget(pTo.x, pTo.y, board), "move", pTo.x, pTo.y);
-    }, 30);
-
-    pushTimer(() => {
-      if (!EYE.autoPlay) return;
-      dispatchBoardPointer(pickBoardTarget(pTo.x, pTo.y, board), "up", pTo.x, pTo.y);
+      if (!EYE.autoPlay) {
+        syntheticCaptureId = null;
+        return;
+      }
+      const tTo = pickBoardTarget(pTo.x, pTo.y, board);
+      firePointer(tTo, "pointermove", pTo.x, pTo.y, -1, 0, 0);
+      firePointer(tTo, "pointerdown", pTo.x, pTo.y, 0, 1, 0.5);
+      firePointer(tTo, "pointerup", pTo.x, pTo.y, 0, 0, 0);
+      fireMouse(tTo, "click", pTo.x, pTo.y, 0, 0, 1);
       if (promo) {
         pushTimer(() => clickPromotionChoice(promo, moverCh), 70);
       }
-    }, 60);
+    }, 55);
 
+    // Stage 2 (170ms): Pure PointerEvent drag if FEN is still unchanged.
     pushTimer(() => {
-      if (!EYE.autoPlay) return;
-      const cur = scanOnce();
-      if (!cur || !expectedFen || cur.fen !== expectedFen) return;
-      const tFrom = pickBoardTarget(pFrom.x, pFrom.y, board);
-      dispatchBoardPointer(tFrom, "down", pFrom.x, pFrom.y);
-      dispatchBoardPointer(tFrom, "up", pFrom.x, pFrom.y);
-      dispatchBoardPointer(tFrom, "click", pFrom.x, pFrom.y);
+      if (!isStillUnchanged()) {
+        syntheticCaptureId = null;
+        return;
+      }
+      const dFrom = pickBoardTarget(pFrom.x, pFrom.y, board);
+      firePointer(dFrom, "pointermove", pFrom.x, pFrom.y, -1, 0, 0);
+      firePointer(dFrom, "pointerdown", pFrom.x, pFrom.y, 0, 1, 0.5);
+
       pushTimer(() => {
-        if (!EYE.autoPlay) return;
-        const tTo = pickBoardTarget(pTo.x, pTo.y, board);
-        dispatchBoardPointer(tTo, "down", pTo.x, pTo.y);
-        dispatchBoardPointer(tTo, "up", pTo.x, pTo.y);
-        dispatchBoardPointer(tTo, "click", pTo.x, pTo.y);
+        if (!EYE.autoPlay) {
+          syntheticCaptureId = null;
+          return;
+        }
+        for (const frac of [0.25, 0.6, 1]) {
+          const mx = pFrom.x + (pTo.x - pFrom.x) * frac;
+          const my = pFrom.y + (pTo.y - pFrom.y) * frac;
+          firePointer(pickBoardTarget(mx, my, board), "pointermove", mx, my, -1, 1, 0.5);
+        }
+      }, 30);
+
+      pushTimer(() => {
+        if (!EYE.autoPlay) {
+          syntheticCaptureId = null;
+          return;
+        }
+        firePointer(pickBoardTarget(pTo.x, pTo.y, board), "pointerup", pTo.x, pTo.y, 0, 0, 0);
         if (promo) {
           pushTimer(() => clickPromotionChoice(promo, moverCh), 70);
         }
-      }, 45);
-    }, 150);
+      }, 65);
+
+      // Stage 3 (+140ms -> 310ms): Pure MouseEvent drag for mouse-only boards (e.g. Lichess cg-board).
+      pushTimer(() => {
+        if (!isStillUnchanged()) {
+          syntheticCaptureId = null;
+          return;
+        }
+        const mFrom = pickBoardTarget(pFrom.x, pFrom.y, board);
+        fireMouse(mFrom, "mousemove", pFrom.x, pFrom.y, 0, 0, 0);
+        fireMouse(mFrom, "mousedown", pFrom.x, pFrom.y, 0, 1, 1);
+
+        pushTimer(() => {
+          if (!EYE.autoPlay) {
+            syntheticCaptureId = null;
+            return;
+          }
+          const midX = (pFrom.x + pTo.x) / 2;
+          const midY = (pFrom.y + pTo.y) / 2;
+          fireMouse(board, "mousemove", midX, midY, 0, 1, 0);
+          fireMouse(pickBoardTarget(pTo.x, pTo.y, board), "mousemove", pTo.x, pTo.y, 0, 1, 0);
+        }, 30);
+
+        pushTimer(() => {
+          if (!EYE.autoPlay) {
+            syntheticCaptureId = null;
+            return;
+          }
+          fireMouse(pickBoardTarget(pTo.x, pTo.y, board), "mouseup", pTo.x, pTo.y, 0, 0, 1);
+          if (promo) {
+            pushTimer(() => clickPromotionChoice(promo, moverCh), 70);
+          }
+        }, 65);
+
+        // Stage 4 (+140ms -> 450ms): Pure MouseEvent click-to-move final fallback.
+        pushTimer(() => {
+          if (!isStillUnchanged()) {
+            syntheticCaptureId = null;
+            return;
+          }
+          const cFrom = pickBoardTarget(pFrom.x, pFrom.y, board);
+          fireMouse(cFrom, "mousedown", pFrom.x, pFrom.y, 0, 1, 1);
+          fireMouse(cFrom, "mouseup", pFrom.x, pFrom.y, 0, 0, 1);
+          fireMouse(cFrom, "click", pFrom.x, pFrom.y, 0, 0, 1);
+
+          pushTimer(() => {
+            if (!EYE.autoPlay) {
+              syntheticCaptureId = null;
+              return;
+            }
+            const cTo = pickBoardTarget(pTo.x, pTo.y, board);
+            fireMouse(cTo, "mousedown", pTo.x, pTo.y, 0, 1, 1);
+            fireMouse(cTo, "mouseup", pTo.x, pTo.y, 0, 0, 1);
+            fireMouse(cTo, "click", pTo.x, pTo.y, 0, 0, 1);
+            if (promo) {
+              pushTimer(() => clickPromotionChoice(promo, moverCh), 70);
+            }
+            pushTimer(() => {
+              syntheticCaptureId = null;
+            }, 90);
+          }, 50);
+        }, 140);
+      }, 140);
+    }, 170);
 
     EYE.lastAutoMove = uci;
     log("autoplay", uci, "ptr");
@@ -477,18 +654,19 @@ window.__eyeReportUrl = "";
   function scheduleAutoPlay(picked, fen) {
     clearAutoPlayTimer();
     if (!EYE.autoPlay || !picked || !picked.uci || !fen) return;
+    const key = fenKey(fen);
     const parts = String(fen).trim().split(/\s+/);
     const turn = parts[1] === "b" ? "b" : parts[1] === "w" ? "w" : EYE.turn;
     const playerTurn = EYE.flipped ? "b" : "w";
     if (turn !== playerTurn) return;
-    if (fen === lastAutoPlayedFen) return;
+    if (key && key === lastAutoPlayedFen) return;
 
     autoPlayTimer = setTimeout(() => {
       autoPlayTimer = 0;
-      if (!EYE.autoPlay || EYE.fen !== fen) return;
+      if (!EYE.autoPlay || fenKey(EYE.fen) !== key) return;
       const nowTurn = String(EYE.fen || "").trim().split(/\s+/)[1] || EYE.turn;
       if (nowTurn !== (EYE.flipped ? "b" : "w")) return;
-      lastAutoPlayedFen = fen;
+      lastAutoPlayedFen = key;
       executeAutoMove(picked.uci, fen);
     }, AUTOPLAY_DELAY_MS);
   }
