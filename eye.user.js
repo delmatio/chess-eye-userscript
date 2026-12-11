@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.7.10
+// @version      2.7.11
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -127,7 +127,8 @@ window.__eyeReportUrl = "";
 
   const IS_MOBILE =
     typeof navigator !== "undefined" && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
-  const AUTOPLAY_DELAY_MS = 250;
+  const AUTOPLAY_DELAYS = [0, 100, 250, 500, 1000];
+  const AUTOPLAY_LABELS = { 0: "0", 100: "0.1", 250: "0.25", 500: "0.5", 1000: "1" };
 
   function saveCfg() {
     try {
@@ -141,6 +142,7 @@ window.__eyeReportUrl = "";
           peekOnly: EYE.peekOnly,
           voice: EYE.voice,
           autoPlay: EYE.autoPlay,
+          autoPlayMs: EYE.autoPlayMs,
         })
       );
     } catch (_) {
@@ -165,6 +167,7 @@ window.__eyeReportUrl = "";
     peekOnly: typeof savedCfg.peekOnly === "boolean" ? savedCfg.peekOnly : true,
     voice: typeof savedCfg.voice === "boolean" ? savedCfg.voice : !IS_MOBILE,
     autoPlay: typeof savedCfg.autoPlay === "boolean" ? savedCfg.autoPlay : false,
+    autoPlayMs: AUTOPLAY_DELAYS.includes(savedCfg.autoPlayMs) ? savedCfg.autoPlayMs : 250,
     peeking: false,
     thinkMs: 0,
     fenSince: 0,
@@ -651,6 +654,11 @@ window.__eyeReportUrl = "";
     return true;
   }
 
+  function formatAutoDelay(ms, compact) {
+    const label = ms in AUTOPLAY_LABELS ? AUTOPLAY_LABELS[ms] : String(ms / 1000);
+    return compact ? label : `${label}с`;
+  }
+
   function scheduleAutoPlay(picked, fen) {
     clearAutoPlayTimer();
     if (!EYE.autoPlay || !picked || !picked.uci || !fen) return;
@@ -661,6 +669,7 @@ window.__eyeReportUrl = "";
     if (turn !== playerTurn) return;
     if (key && key === lastAutoPlayedFen) return;
 
+    const delay = AUTOPLAY_DELAYS.includes(EYE.autoPlayMs) ? EYE.autoPlayMs : 250;
     autoPlayTimer = setTimeout(() => {
       autoPlayTimer = 0;
       if (!EYE.autoPlay || fenKey(EYE.fen) !== key) return;
@@ -668,14 +677,36 @@ window.__eyeReportUrl = "";
       if (nowTurn !== (EYE.flipped ? "b" : "w")) return;
       lastAutoPlayedFen = key;
       executeAutoMove(picked.uci, fen);
-    }, AUTOPLAY_DELAY_MS);
+    }, delay);
+  }
+
+  function setAutoPlayDelay(nextMs) {
+    if (!AUTOPLAY_DELAYS.includes(nextMs)) return;
+    EYE.autoPlayMs = nextMs;
+    saveCfg();
+    renderHud();
+    toast(`Автоплей: ${formatAutoDelay(nextMs, false)}`);
+    log("autoplay_ms", nextMs);
+    if (EYE.autoPlay && EYE.moves.length) {
+      const picked = EYE.moves.find((m) => m.picked) || EYE.moves[0];
+      const curKey = fenKey(EYE.fen);
+      if (picked && (autoPlayTimer || (curKey && curKey !== lastAutoPlayedFen))) {
+        scheduleAutoPlay(picked, EYE.fen);
+      }
+    }
+  }
+
+  function cycleAutoPlayDelay() {
+    const idx = AUTOPLAY_DELAYS.indexOf(EYE.autoPlayMs);
+    const next = AUTOPLAY_DELAYS[(idx + 1) % AUTOPLAY_DELAYS.length];
+    setAutoPlayDelay(next);
   }
 
   function toggleAutoPlay() {
     EYE.autoPlay = !EYE.autoPlay;
     saveCfg();
     renderHud();
-    toast(EYE.autoPlay ? "Автоплей: вкл (0.25с)" : "Автоплей: выкл");
+    toast(EYE.autoPlay ? `Автоплей: ${formatAutoDelay(EYE.autoPlayMs, false)}` : "Автоплей: выкл");
     log("autoplay", EYE.autoPlay ? "on" : "off");
     if (!EYE.autoPlay) {
       clearAutoPlayTimer();
@@ -3429,6 +3460,7 @@ window.__eyeReportUrl = "";
   let hudAccEl = null;
   let hudPinBtn = null;
   let hudAutoBtn = null;
+  let hudAutoDelayBtn = null;
   let hudVoiceBtn = null;
   let hudMirrorBtn = null;
   let hudHideBtn = null;
@@ -3912,6 +3944,11 @@ window.__eyeReportUrl = "";
       btn.style.padding = iconPad;
       btn.style.fontSize = iconFont;
     }
+    if (hudAutoDelayBtn) {
+      hudAutoDelayBtn.style.padding = compact ? "5px 4px" : "6px 6px";
+      hudAutoDelayBtn.style.fontSize = compact ? "9px" : "10px";
+      hudAutoDelayBtn.textContent = formatAutoDelay(EYE.autoPlayMs, compact);
+    }
   }
 
   function ensureHud() {
@@ -4023,9 +4060,15 @@ window.__eyeReportUrl = "";
     hudEl.appendChild(hudButtons.lose);
 
     hudAutoBtn = makeBtn("⚡", () => toggleAutoPlay());
-    hudAutoBtn.title = "Автоплей 0.25с (Ctrl+Shift+A)";
+    hudAutoBtn.title = "Автоплей (Ctrl+Shift+A)";
     hudAutoBtn.style.padding = "6px 7px";
     hudEl.appendChild(hudAutoBtn);
+
+    hudAutoDelayBtn = makeBtn(formatAutoDelay(EYE.autoPlayMs, isCompactHud()), () => cycleAutoPlayDelay());
+    hudAutoDelayBtn.title = "Задержка автоплея: 0 / 0.1 / 0.25 / 0.5 / 1с (Ctrl+Shift+S)";
+    hudAutoDelayBtn.style.padding = "6px 6px";
+    hudAutoDelayBtn.style.display = EYE.autoPlay ? "inline" : "none";
+    hudEl.appendChild(hudAutoDelayBtn);
 
     hudMirrorBtn = makeBtn("↻", () => toggleMirror());
     hudMirrorBtn.title = "Перевернуть доску (Ctrl+Shift+F)";
@@ -4149,6 +4192,14 @@ window.__eyeReportUrl = "";
       hudAutoBtn.style.color = EYE.autoPlay ? "#4ade80" : "#94a3b8";
       hudAutoBtn.style.borderColor = EYE.autoPlay ? "rgba(34,197,94,.6)" : "transparent";
       hudAutoBtn.style.opacity = EYE.autoPlay ? "1" : "0.55";
+      hudAutoBtn.title = `Автоплей ${formatAutoDelay(EYE.autoPlayMs, false)} (Ctrl+Shift+A)`;
+    }
+
+    if (hudAutoDelayBtn) {
+      hudAutoDelayBtn.style.display = EYE.autoPlay ? "inline" : "none";
+      hudAutoDelayBtn.style.background = "rgba(34,197,94,.16)";
+      hudAutoDelayBtn.style.color = "#86efac";
+      hudAutoDelayBtn.style.borderColor = "rgba(34,197,94,.45)";
     }
 
     if (hudVoiceBtn) {
@@ -4432,6 +4483,9 @@ window.__eyeReportUrl = "";
         } else if (code === "KeyA" || key === "a" || key === "ф") {
           block();
           toggleAutoPlay();
+        } else if (code === "KeyS" || key === "s" || key === "ы") {
+          block();
+          cycleAutoPlayDelay();
         } else if (code === "KeyR" || key === "r" || key === "к") {
           block();
           const p = EYE.moves.find((m) => m.picked) || EYE.moves[0];
@@ -4498,6 +4552,8 @@ window.__eyeReportUrl = "";
     togglePeekOnly,
     toggleVoice,
     toggleAutoPlay,
+    setAutoPlayDelay,
+    cycleAutoPlayDelay,
     scheduleAutoPlay,
     executeAutoMove,
     isCompactHud,
