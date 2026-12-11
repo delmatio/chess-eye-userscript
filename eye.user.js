@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.7.8
+// @version      2.7.9
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -127,6 +127,7 @@ window.__eyeReportUrl = "";
 
   const IS_MOBILE =
     typeof navigator !== "undefined" && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
+  const AUTOPLAY_DELAY_MS = 250;
 
   function saveCfg() {
     try {
@@ -139,6 +140,7 @@ window.__eyeReportUrl = "";
           hudPos: EYE.hudPos,
           peekOnly: EYE.peekOnly,
           voice: EYE.voice,
+          autoPlay: EYE.autoPlay,
         })
       );
     } catch (_) {
@@ -162,11 +164,13 @@ window.__eyeReportUrl = "";
       : null,
     peekOnly: typeof savedCfg.peekOnly === "boolean" ? savedCfg.peekOnly : true,
     voice: typeof savedCfg.voice === "boolean" ? savedCfg.voice : !IS_MOBILE,
+    autoPlay: typeof savedCfg.autoPlay === "boolean" ? savedCfg.autoPlay : false,
     peeking: false,
     thinkMs: 0,
     fenSince: 0,
     legitAcc: null,
     lastSpoken: "",
+    lastAutoMove: "",
     picked: null,
     moves: [],
     best: null,
@@ -185,6 +189,9 @@ window.__eyeReportUrl = "";
   let peekArmed = false;
   let legitStats = { moves: 0, totalLossCp: 0, lastFen: "" };
   let lastSpokenKey = "";
+  let autoPlayTimer = 0;
+  let autoPlayStepTimers = [];
+  let lastAutoPlayedFen = "";
 
   const PIECE_RU = { p: "пешка", n: "конь", b: "слон", r: "ладья", q: "ферзь", k: "король" };
   const PROMO_RU = { q: "ферзя", r: "ладью", b: "слона", n: "коня" };
@@ -278,6 +285,228 @@ window.__eyeReportUrl = "";
       } catch (_) {
         /* ignore */
       }
+    }
+  }
+
+  function clearAutoPlayTimer() {
+    if (autoPlayTimer) {
+      clearTimeout(autoPlayTimer);
+      autoPlayTimer = 0;
+    }
+    if (autoPlayStepTimers.length) {
+      for (const id of autoPlayStepTimers) clearTimeout(id);
+      autoPlayStepTimers = [];
+    }
+  }
+
+  function pickBoardTarget(x, y, board) {
+    try {
+      if (typeof document.elementFromPoint === "function") {
+        const hit = document.elementFromPoint(x, y);
+        if (hit && (!hit.id || !String(hit.id).startsWith("__eye_"))) {
+          if (hit === board || (board && typeof board.contains === "function" && board.contains(hit))) {
+            return hit;
+          }
+        }
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    return board;
+  }
+
+  function dispatchBoardPointer(el, phase, x, y) {
+    if (!el || typeof el.dispatchEvent !== "function") return;
+    const isDown = phase === "down";
+    const isMove = phase === "move";
+    const buttons = isDown || isMove ? 1 : 0;
+    const pName = isDown ? "pointerdown" : isMove ? "pointermove" : phase === "up" ? "pointerup" : "";
+    const mName = isDown ? "mousedown" : isMove ? "mousemove" : phase === "up" ? "mouseup" : "click";
+    const base = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: typeof window !== "undefined" ? window : undefined,
+      clientX: x,
+      clientY: y,
+      screenX: x,
+      screenY: y,
+      button: 0,
+      buttons,
+    };
+    try {
+      if (pName && typeof PointerEvent === "function") {
+        el.dispatchEvent(new PointerEvent(pName, Object.assign({ pointerId: 1, pointerType: "mouse", isPrimary: true }, base)));
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    try {
+      if (typeof MouseEvent === "function") {
+        el.dispatchEvent(new MouseEvent(mName, base));
+      } else {
+        el.dispatchEvent(Object.assign({ type: mName }, base));
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function clickPromotionChoice(promo, color) {
+    if (!promo || typeof document.querySelectorAll !== "function") return false;
+    const c = color === "b" ? "b" : "w";
+    const token = c + promo;
+    const roleMap = { q: "queen", r: "rook", b: "bishop", n: "knight" };
+    const role = roleMap[promo] || "queen";
+    const selectors = [
+      `.promotion-window [data-piece="${token}"]`,
+      `.promotion-window .${token}`,
+      `#promotion-choice square piece.${role}`,
+      `[class*="promot"] [data-piece="${promo}"]`,
+      `[class*="promot"] [data-role="${role}"]`,
+    ];
+    for (const sel of selectors) {
+      try {
+        const list = document.querySelectorAll(sel);
+        if (list && list.length) {
+          const btn = list[0];
+          if (typeof btn.click === "function") btn.click();
+          else dispatchBoardPointer(btn, "click", 0, 0);
+          return true;
+        }
+      } catch (_) {
+        /* ignore */
+      }
+    }
+    return false;
+  }
+
+  function executeAutoMove(uci, expectedFen) {
+    if (!uci || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) return false;
+    const board = EYE.board || findBoard();
+    if (!board) return false;
+
+    const from = uci.slice(0, 2);
+    const to = uci.slice(2, 4);
+    const promo = uci[4] || "";
+
+    try {
+      const ctrl =
+        board.game
+          ? board
+          : typeof board.querySelector === "function"
+          ? board.querySelector("wc-chess-board, chess-board")
+          : null;
+      const g = ctrl && ctrl.game;
+      if (g && typeof g.move === "function") {
+        const beforeFen = typeof g.getFEN === "function" ? g.getFEN() : "";
+        g.move({
+          from,
+          to,
+          promotion: promo || "q",
+          animate: true,
+          userGenerated: true,
+          userGeneratedDrop: true,
+        });
+        const afterFen = typeof g.getFEN === "function" ? g.getFEN() : "";
+        if (!beforeFen || (afterFen && afterFen !== beforeFen)) {
+          EYE.lastAutoMove = uci;
+          log("autoplay", uci, "api");
+          return true;
+        }
+      }
+    } catch (_) {
+      /* fall through to pointer/mouse input */
+    }
+
+    const rect = boardRect(board);
+    if (!rect || rect.width < 20 || rect.height < 20) return false;
+
+    const pFrom = squareCenter(from, rect, EYE.flipped);
+    const pTo = squareCenter(to, rect, EYE.flipped);
+    const moverCh = expectedFen && typeof expectedFen === "string" ? expectedFen.split(" ")[1] || EYE.turn : EYE.turn;
+    const pushTimer = (fn, ms) => {
+      const id = setTimeout(fn, ms);
+      autoPlayStepTimers.push(id);
+    };
+
+    const downTarget = pickBoardTarget(pFrom.x, pFrom.y, board);
+    dispatchBoardPointer(downTarget, "down", pFrom.x, pFrom.y);
+
+    pushTimer(() => {
+      if (!EYE.autoPlay) return;
+      const midX = (pFrom.x + pTo.x) / 2;
+      const midY = (pFrom.y + pTo.y) / 2;
+      dispatchBoardPointer(board, "move", midX, midY);
+      dispatchBoardPointer(pickBoardTarget(pTo.x, pTo.y, board), "move", pTo.x, pTo.y);
+    }, 30);
+
+    pushTimer(() => {
+      if (!EYE.autoPlay) return;
+      dispatchBoardPointer(pickBoardTarget(pTo.x, pTo.y, board), "up", pTo.x, pTo.y);
+      if (promo) {
+        pushTimer(() => clickPromotionChoice(promo, moverCh), 70);
+      }
+    }, 60);
+
+    pushTimer(() => {
+      if (!EYE.autoPlay) return;
+      const cur = scanOnce();
+      if (!cur || !expectedFen || cur.fen !== expectedFen) return;
+      const tFrom = pickBoardTarget(pFrom.x, pFrom.y, board);
+      dispatchBoardPointer(tFrom, "down", pFrom.x, pFrom.y);
+      dispatchBoardPointer(tFrom, "up", pFrom.x, pFrom.y);
+      dispatchBoardPointer(tFrom, "click", pFrom.x, pFrom.y);
+      pushTimer(() => {
+        if (!EYE.autoPlay) return;
+        const tTo = pickBoardTarget(pTo.x, pTo.y, board);
+        dispatchBoardPointer(tTo, "down", pTo.x, pTo.y);
+        dispatchBoardPointer(tTo, "up", pTo.x, pTo.y);
+        dispatchBoardPointer(tTo, "click", pTo.x, pTo.y);
+        if (promo) {
+          pushTimer(() => clickPromotionChoice(promo, moverCh), 70);
+        }
+      }, 45);
+    }, 150);
+
+    EYE.lastAutoMove = uci;
+    log("autoplay", uci, "ptr");
+    return true;
+  }
+
+  function scheduleAutoPlay(picked, fen) {
+    clearAutoPlayTimer();
+    if (!EYE.autoPlay || !picked || !picked.uci || !fen) return;
+    const parts = String(fen).trim().split(/\s+/);
+    const turn = parts[1] === "b" ? "b" : parts[1] === "w" ? "w" : EYE.turn;
+    const playerTurn = EYE.flipped ? "b" : "w";
+    if (turn !== playerTurn) return;
+    if (fen === lastAutoPlayedFen) return;
+
+    autoPlayTimer = setTimeout(() => {
+      autoPlayTimer = 0;
+      if (!EYE.autoPlay || EYE.fen !== fen) return;
+      const nowTurn = String(EYE.fen || "").trim().split(/\s+/)[1] || EYE.turn;
+      if (nowTurn !== (EYE.flipped ? "b" : "w")) return;
+      lastAutoPlayedFen = fen;
+      executeAutoMove(picked.uci, fen);
+    }, AUTOPLAY_DELAY_MS);
+  }
+
+  function toggleAutoPlay() {
+    EYE.autoPlay = !EYE.autoPlay;
+    saveCfg();
+    renderHud();
+    toast(EYE.autoPlay ? "Автоплей: вкл (0.25с)" : "Автоплей: выкл");
+    log("autoplay", EYE.autoPlay ? "on" : "off");
+    if (!EYE.autoPlay) {
+      clearAutoPlayTimer();
+      return;
+    }
+    lastAutoPlayedFen = "";
+    if (EYE.moves.length) {
+      const picked = EYE.moves.find((m) => m.picked) || EYE.moves[0];
+      if (picked) scheduleAutoPlay(picked, EYE.fen);
     }
   }
 
@@ -1934,6 +2163,7 @@ window.__eyeReportUrl = "";
       drawArrows();
       renderHud();
       maybeSpeakPicked(picked, curFen, false);
+      scheduleAutoPlay(picked, curFen);
       log("moves", `[${EYE.mode}]`, selected.map((m) => `${m.picked ? "*" : ""}${m.uci} ${m.score ?? "M" + m.mate}`).join(" | "));
       report("moves");
     },
@@ -3020,11 +3250,16 @@ window.__eyeReportUrl = "";
   let hudPaceEl = null;
   let hudAccEl = null;
   let hudPinBtn = null;
+  let hudAutoBtn = null;
   let hudVoiceBtn = null;
   let hudMirrorBtn = null;
   let hudHideBtn = null;
   let peekEl = null;
   let peekDot = null;
+
+  function isCompactHud() {
+    return IS_MOBILE || (window.innerWidth || 999) <= 520;
+  }
 
   function listen(target, event, handler, opts) {
     if (target && typeof target.addEventListener === "function") {
@@ -3437,7 +3672,9 @@ window.__eyeReportUrl = "";
     if (EYE.hudPos) {
       const vw = window.innerWidth || 390;
       const vh = window.innerHeight || 844;
-      const left = Math.max(6, Math.min(vw - 240, EYE.hudPos.left));
+      const maxWidthGuess = hudEl.offsetWidth ? hudEl.offsetWidth + 8 : isCompactHud() ? 270 : 340;
+      const clampX = Math.max(6, vw - Math.min(vw - 12, maxWidthGuess));
+      const left = Math.max(6, Math.min(clampX, EYE.hudPos.left));
       const top = Math.max(6, Math.min(vh - 42, EYE.hudPos.top));
       hudEl.style.left = `${Math.round(left)}px`;
       hudEl.style.top = `${Math.round(top)}px`;
@@ -3446,6 +3683,56 @@ window.__eyeReportUrl = "";
       hudEl.style.left = "50%";
       hudEl.style.top = "8px";
       hudEl.style.transform = "translateX(-50%)";
+    }
+  }
+
+  function applyHudCompact() {
+    if (!hudEl) return;
+    const compact = isCompactHud();
+    hudEl.style.gap = compact ? "1px" : "3px";
+    hudEl.style.padding = compact ? "2px 4px" : "3px 5px";
+    if (hudDot) {
+      hudDot.style.width = compact ? "6px" : "7px";
+      hudDot.style.height = compact ? "6px" : "7px";
+      hudDot.style.margin = compact ? "0 2px" : "0 4px 0 3px";
+    }
+    if (hudEngEl) {
+      hudEngEl.style.display = compact ? "none" : "inline";
+    }
+    if (hudPaceEl) {
+      hudPaceEl.style.fontSize = compact ? "9px" : "10px";
+      hudPaceEl.style.minWidth = compact ? "14px" : "22px";
+      hudPaceEl.style.margin = compact ? "0 1px 0 0" : "0 3px 0 0";
+    }
+    if (hudAccEl) {
+      hudAccEl.style.fontSize = compact ? "9px" : "10px";
+      hudAccEl.style.margin = compact ? "0 1px 0 0" : "0 3px 0 0";
+    }
+    const modePad = compact ? "5px 5px" : "6px 8px";
+    const modeFont = compact ? "10px" : "11px";
+    if (hudButtons.win) {
+      hudButtons.win.style.padding = modePad;
+      hudButtons.win.style.fontSize = modeFont;
+      hudButtons.win.textContent = compact ? "Поб." : "Победа";
+    }
+    if (hudButtons.legit) {
+      hudButtons.legit.style.padding = modePad;
+      hudButtons.legit.style.fontSize = modeFont;
+      const pct = LEGIT_PRESETS[EYE.legitLevel].label;
+      hudButtons.legit.textContent =
+        EYE.mode === "legit" ? (compact ? `Лег. ${pct}` : `Легит ${pct}`) : compact ? "Лег." : "Легит";
+    }
+    if (hudButtons.lose) {
+      hudButtons.lose.style.padding = modePad;
+      hudButtons.lose.style.fontSize = modeFont;
+      hudButtons.lose.textContent = compact ? "Слив" : "Проигр.";
+    }
+    const iconPad = compact ? "5px 4px" : "6px 7px";
+    const iconFont = compact ? "10px" : "11px";
+    for (const btn of [hudAutoBtn, hudMirrorBtn, hudVoiceBtn, hudPinBtn, hudHideBtn]) {
+      if (!btn) continue;
+      btn.style.padding = iconPad;
+      btn.style.fontSize = iconFont;
     }
   }
 
@@ -3466,6 +3753,10 @@ window.__eyeReportUrl = "";
       "align-items:center",
       "gap:3px",
       "padding:3px 5px",
+      "max-width:calc(100vw - 10px)",
+      "box-sizing:border-box",
+      "overflow-x:auto",
+      "scrollbar-width:none",
       "border-radius:999px",
       "background:rgba(24,26,31,.92)",
       "backdrop-filter:blur(12px)",
@@ -3513,6 +3804,7 @@ window.__eyeReportUrl = "";
         "border-radius:999px",
         "cursor:pointer",
         "white-space:nowrap",
+        "flex:none",
         "transition:background .15s,color .15s,border-color .15s",
       ].join(";");
       let lastTouchAt = -Infinity;
@@ -3552,6 +3844,11 @@ window.__eyeReportUrl = "";
     hudEl.appendChild(hudButtons.legit);
     hudEl.appendChild(hudButtons.lose);
 
+    hudAutoBtn = makeBtn("⚡", () => toggleAutoPlay());
+    hudAutoBtn.title = "Автоплей 0.25с (Ctrl+Shift+A)";
+    hudAutoBtn.style.padding = "6px 7px";
+    hudEl.appendChild(hudAutoBtn);
+
     hudMirrorBtn = makeBtn("↻", () => toggleMirror());
     hudMirrorBtn.title = "Перевернуть доску (Ctrl+Shift+F)";
     hudMirrorBtn.style.padding = "6px 7px";
@@ -3571,6 +3868,17 @@ window.__eyeReportUrl = "";
     hudHideBtn.title = "Скрыть HUD (3 пальца ×3 / Ctrl+Shift+H)";
     hudHideBtn.style.padding = "6px 7px";
     hudEl.appendChild(hudHideBtn);
+
+    listen(
+      window,
+      "resize",
+      () => {
+        if (!hudEl || !hudEl.isConnected) return;
+        applyHudPosition();
+        applyHudCompact();
+      },
+      { passive: true }
+    );
 
     // Dragging support for phone and desktop; allow >=3-finger touch gestures through.
     let drag = null;
@@ -3629,6 +3937,7 @@ window.__eyeReportUrl = "";
     listen(window, "pointercancel", endDrag, { capture: true });
 
     host.appendChild(hudEl);
+    applyHudCompact();
     return hudEl;
   }
 
@@ -3651,13 +3960,17 @@ window.__eyeReportUrl = "";
     el.style.borderColor = modeAccent.bd;
     el.style.boxShadow = `0 8px 24px rgba(0,0,0,.44), 0 0 14px ${modeAccent.glow}`;
 
-    if (hudButtons.legit) {
-      hudButtons.legit.textContent =
-        EYE.mode === "legit" ? `Легит ${LEGIT_PRESETS[EYE.legitLevel].label}` : "Легит";
-    }
+    applyHudCompact();
 
     if (hudPinBtn) {
       hudPinBtn.textContent = EYE.peekOnly ? "🔒" : "📌";
+    }
+
+    if (hudAutoBtn) {
+      hudAutoBtn.style.background = EYE.autoPlay ? "rgba(34,197,94,.24)" : "transparent";
+      hudAutoBtn.style.color = EYE.autoPlay ? "#4ade80" : "#94a3b8";
+      hudAutoBtn.style.borderColor = EYE.autoPlay ? "rgba(34,197,94,.6)" : "transparent";
+      hudAutoBtn.style.opacity = EYE.autoPlay ? "1" : "0.55";
     }
 
     if (hudVoiceBtn) {
@@ -3861,6 +4174,8 @@ window.__eyeReportUrl = "";
       }
 
       lastFen = state.fen;
+      clearAutoPlayTimer();
+      lastAutoPlayedFen = "";
       EYE.fenSince = performance.now();
       EYE.status = "analysing";
       renderPeekDot();
@@ -3936,6 +4251,9 @@ window.__eyeReportUrl = "";
         } else if (code === "KeyV" || key === "v" || key === "м") {
           block();
           toggleVoice();
+        } else if (code === "KeyA" || key === "a" || key === "ф") {
+          block();
+          toggleAutoPlay();
         } else if (code === "KeyR" || key === "r" || key === "к") {
           block();
           const p = EYE.moves.find((m) => m.picked) || EYE.moves[0];
@@ -4001,6 +4319,10 @@ window.__eyeReportUrl = "";
     setPeeking,
     togglePeekOnly,
     toggleVoice,
+    toggleAutoPlay,
+    scheduleAutoPlay,
+    executeAutoMove,
+    isCompactHud,
     formatMoveSpeech,
     maybeSpeakPicked,
     installHudToggle,
