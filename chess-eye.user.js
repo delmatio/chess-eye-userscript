@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.7.11
+// @version      2.7.12
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -3185,11 +3185,6 @@ window.__eyeReportUrl = "";
       const isMuted = (EYE.mode === "legit" || EYE.mode === "lose") && move.role && !move.picked;
       const isPrimary = move.picked || (!move.role && index === 0);
       const alpha = isPrimary ? 1 : isMuted && EYE.mode === "legit" ? 0.38 : 0.46;
-      const snappy = EYE.peekOnly && EYE.peeking;
-      const delay = index * (snappy ? 16 : 65);
-      const drawMs = snappy ? 110 : 340;
-      const fadeMs = snappy ? 90 : 240;
-      const headOff = snappy ? 30 : 150;
 
       const gradId = `__eye_g_${index}`;
       const grad = document.createElementNS(ns, "linearGradient");
@@ -3235,7 +3230,6 @@ window.__eyeReportUrl = "";
         fromSq.setAttribute("d", squareBoxPath(plan.fromCol, plan.fromRow, cell, 0.5));
         fromSq.setAttribute("fill", fromFill);
         fromSq.setAttribute("stroke", "none");
-        fromSq.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay}ms both`;
         underlayGroup.appendChild(fromSq);
 
         const toSq = document.createElementNS(ns, "path");
@@ -3245,7 +3239,6 @@ window.__eyeReportUrl = "";
         toSq.setAttribute("stroke", sqStroke);
         toSq.setAttribute("stroke-width", "2.2");
         toSq.setAttribute("stroke-opacity", "0.90");
-        toSq.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay}ms both`;
         underlayGroup.appendChild(toSq);
 
         if (isCapture) {
@@ -3256,7 +3249,6 @@ window.__eyeReportUrl = "";
           capRing.setAttribute("stroke", "#f43f5e");
           capRing.setAttribute("stroke-width", "1.6");
           capRing.setAttribute("stroke-opacity", "0.72");
-          capRing.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
           underlayGroup.appendChild(capRing);
         }
 
@@ -3267,7 +3259,6 @@ window.__eyeReportUrl = "";
         originDot.setAttribute("fill", pal.to);
         originDot.setAttribute("stroke", "#ffffff");
         originDot.setAttribute("stroke-width", "1.5");
-        originDot.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay}ms both`;
         g.appendChild(originDot);
       }
 
@@ -3281,11 +3272,6 @@ window.__eyeReportUrl = "";
       casing.setAttribute("stroke", "#090d16");
       casing.setAttribute("stroke-width", (plan.width + (isPrimary ? 3.4 : 2.0)).toFixed(1));
       casing.setAttribute("stroke-linecap", "round");
-      casing.style.cssText = [
-        `stroke-dasharray:${plan.shaftLen.toFixed(1)}`,
-        `stroke-dashoffset:${plan.shaftLen.toFixed(1)}`,
-        `animation:__eyeDraw ${drawMs}ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
-      ].join(";");
       casingGroup.appendChild(casing);
 
       const headCasing = document.createElementNS(ns, "path");
@@ -3294,7 +3280,6 @@ window.__eyeReportUrl = "";
       headCasing.setAttribute("stroke", "#090d16");
       headCasing.setAttribute("stroke-width", isPrimary ? "3.4" : "2.0");
       headCasing.setAttribute("stroke-linejoin", "round");
-      headCasing.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
       casingGroup.appendChild(headCasing);
       g.appendChild(casingGroup);
 
@@ -3308,11 +3293,6 @@ window.__eyeReportUrl = "";
       shaft.setAttribute("stroke", `url(#${gradId})`);
       shaft.setAttribute("stroke-width", plan.width.toFixed(1));
       shaft.setAttribute("stroke-linecap", "round");
-      shaft.style.cssText = [
-        `stroke-dasharray:${plan.shaftLen.toFixed(1)}`,
-        `stroke-dashoffset:${plan.shaftLen.toFixed(1)}`,
-        `animation:__eyeDraw ${drawMs}ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
-      ].join(";");
       bodyGroup.appendChild(shaft);
 
       if (isPrimary) {
@@ -3323,18 +3303,12 @@ window.__eyeReportUrl = "";
         sheen.setAttribute("stroke-width", (plan.width * 0.24).toFixed(1));
         sheen.setAttribute("stroke-linecap", "round");
         sheen.setAttribute("stroke-opacity", "0.45");
-        sheen.style.cssText = [
-          `stroke-dasharray:${plan.shaftLen.toFixed(1)}`,
-          `stroke-dashoffset:${plan.shaftLen.toFixed(1)}`,
-          `animation:__eyeDraw ${drawMs}ms cubic-bezier(.2,.8,.2,1) ${delay}ms forwards`,
-        ].join(";");
         bodyGroup.appendChild(sheen);
       }
 
       const head = document.createElementNS(ns, "path");
       head.setAttribute("d", plan.headD);
       head.setAttribute("fill", pal.to);
-      head.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
       bodyGroup.appendChild(head);
       g.appendChild(bodyGroup);
 
@@ -3348,7 +3322,6 @@ window.__eyeReportUrl = "";
         mateRing.setAttribute("stroke-width", "1.5");
         mateRing.setAttribute("stroke-dasharray", "3 3");
         mateRing.setAttribute("stroke-opacity", "0.78");
-        mateRing.style.cssText = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
         g.appendChild(mateRing);
       }
 
@@ -3357,7 +3330,6 @@ window.__eyeReportUrl = "";
         const badge = classifyMoveBadge(move, index, plans, isCapture, EYE.fen);
         const src = CHESSCOM_BADGES[badge.kind] || CHESSCOM_BADGES.good;
         const size = bInfo.badgeR * 2;
-        const badgeAnim = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
 
         const img = document.createElementNS(ns, "image");
         img.setAttribute("data-role", "eye-badge");
@@ -3372,7 +3344,7 @@ window.__eyeReportUrl = "";
         img.setAttribute("height", size.toFixed(1));
         img.setAttribute("preserveAspectRatio", "xMidYMid meet");
         if (!isPrimary) img.setAttribute("opacity", "0.95");
-        img.style.cssText = `filter:drop-shadow(0 1px 2.5px rgba(0,0,0,.45));${badgeAnim}`;
+        img.style.cssText = "filter:drop-shadow(0 1px 2.5px rgba(0,0,0,.45))";
         badgeOverlayGroup.appendChild(img);
       }
 
@@ -3388,8 +3360,6 @@ window.__eyeReportUrl = "";
       const pos = placeChip(plan, plans, placed, rect, chipW, chipH, avoidBoxes);
       placed.push({ x: pos.x, y: pos.y, w: chipW, h: chipH });
 
-      const chipIn = `animation:__eyeFade ${fadeMs}ms ease-out ${delay + headOff}ms both`;
-
       const plate = document.createElementNS(ns, "rect");
       plate.setAttribute("x", String((pos.x - chipW / 2).toFixed(1)));
       plate.setAttribute("y", String((pos.y - chipH / 2).toFixed(1)));
@@ -3400,7 +3370,6 @@ window.__eyeReportUrl = "";
       plate.setAttribute("stroke", pal.to);
       plate.setAttribute("stroke-width", isPrimary ? "1.3" : "1.0");
       plate.setAttribute("stroke-opacity", String(isPrimary ? 0.95 : isMuted ? 0.68 : 0.8));
-      plate.style.cssText = chipIn;
       chipsGroup.appendChild(plate);
 
       const label = document.createElementNS(ns, "text");
@@ -3414,7 +3383,6 @@ window.__eyeReportUrl = "";
       label.setAttribute("text-anchor", "middle");
       label.setAttribute("dominant-baseline", "central");
       label.textContent = value;
-      label.style.cssText = chipIn;
       chipsGroup.appendChild(label);
 
       if (isPrimary) {
