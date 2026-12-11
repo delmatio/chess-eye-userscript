@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.7.12
+// @version      2.7.13
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -129,6 +129,7 @@ window.__eyeReportUrl = "";
     typeof navigator !== "undefined" && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
   const AUTOPLAY_DELAYS = [0, 100, 250, 500, 1000];
   const AUTOPLAY_LABELS = { 0: "0", 100: "0.1", 250: "0.25", 500: "0.5", 1000: "1" };
+  const AUTOPLAY_JITTER_MS = 50;
 
   function saveCfg() {
     try {
@@ -659,6 +660,14 @@ window.__eyeReportUrl = "";
     return compact ? label : `${label}с`;
   }
 
+  function computeAutoPlayDelayMs(baseMs, randFn) {
+    const base = AUTOPLAY_DELAYS.includes(baseMs) ? baseMs : 250;
+    if (base <= 0) return 0;
+    const r = typeof randFn === "function" ? randFn() : Math.random();
+    const jitter = Math.round((r * 2 - 1) * AUTOPLAY_JITTER_MS);
+    return Math.max(0, base + jitter);
+  }
+
   function scheduleAutoPlay(picked, fen) {
     clearAutoPlayTimer();
     if (!EYE.autoPlay || !picked || !picked.uci || !fen) return;
@@ -669,7 +678,7 @@ window.__eyeReportUrl = "";
     if (turn !== playerTurn) return;
     if (key && key === lastAutoPlayedFen) return;
 
-    const delay = AUTOPLAY_DELAYS.includes(EYE.autoPlayMs) ? EYE.autoPlayMs : 250;
+    const delay = computeAutoPlayDelayMs(EYE.autoPlayMs);
     autoPlayTimer = setTimeout(() => {
       autoPlayTimer = 0;
       if (!EYE.autoPlay || fenKey(EYE.fen) !== key) return;
@@ -4033,7 +4042,7 @@ window.__eyeReportUrl = "";
     hudEl.appendChild(hudAutoBtn);
 
     hudAutoDelayBtn = makeBtn(formatAutoDelay(EYE.autoPlayMs, isCompactHud()), () => cycleAutoPlayDelay());
-    hudAutoDelayBtn.title = "Задержка автоплея: 0 / 0.1 / 0.25 / 0.5 / 1с (Ctrl+Shift+S)";
+    hudAutoDelayBtn.title = "Задержка автоплея: 0 / 0.1 / 0.25 / 0.5 / 1с (±0.05с, Ctrl+Shift+S)";
     hudAutoDelayBtn.style.padding = "6px 6px";
     hudAutoDelayBtn.style.display = EYE.autoPlay ? "inline" : "none";
     hudEl.appendChild(hudAutoDelayBtn);
@@ -4522,6 +4531,7 @@ window.__eyeReportUrl = "";
     toggleAutoPlay,
     setAutoPlayDelay,
     cycleAutoPlayDelay,
+    computeAutoPlayDelayMs,
     scheduleAutoPlay,
     executeAutoMove,
     isCompactHud,
