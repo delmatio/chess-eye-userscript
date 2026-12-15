@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Eye
 // @namespace    com.killywilliy.chesseye
-// @version      2.7.13
+// @version      2.7.14
 // @description  Reads chess.com, lichess.org, taketaketake.com & more; runs Stockfish 19/10; draws curved arrows + Russian headphone voice prompter
 // @author       killywilliy
 // @match        https://taketaketake.com/*
@@ -196,6 +196,8 @@ window.__eyeReportUrl = "";
   let autoPlayTimer = 0;
   let autoPlayStepTimers = [];
   let lastAutoPlayedFen = "";
+  let pendingAutoPlay = null;
+  let clearNextSearch = true;
 
   const PIECE_RU = { p: "пешка", n: "конь", b: "слон", r: "ладья", q: "ферзь", k: "король" };
   const PROMO_RU = { q: "ферзя", r: "ладью", b: "слона", n: "коня" };
@@ -345,6 +347,7 @@ window.__eyeReportUrl = "";
 
   function clearAutoPlayTimer() {
     syntheticCaptureId = null;
+    pendingAutoPlay = null;
     if (autoPlayTimer) {
       clearTimeout(autoPlayTimer);
       autoPlayTimer = 0;
@@ -669,23 +672,39 @@ window.__eyeReportUrl = "";
   }
 
   function scheduleAutoPlay(picked, fen) {
-    clearAutoPlayTimer();
-    if (!EYE.autoPlay || !picked || !picked.uci || !fen) return;
+    if (!EYE.autoPlay || !picked || !picked.uci || !fen) {
+      clearAutoPlayTimer();
+      return;
+    }
     const key = fenKey(fen);
     const parts = String(fen).trim().split(/\s+/);
     const turn = parts[1] === "b" ? "b" : parts[1] === "w" ? "w" : EYE.turn;
     const playerTurn = EYE.flipped ? "b" : "w";
-    if (turn !== playerTurn) return;
+    if (turn !== playerTurn) {
+      clearAutoPlayTimer();
+      return;
+    }
     if (key && key === lastAutoPlayedFen) return;
 
+    // Pass-2 refinement on the same position upgrades the queued move without resetting the countdown.
+    if (autoPlayTimer && pendingAutoPlay && pendingAutoPlay.key === key) {
+      pendingAutoPlay.uci = picked.uci;
+      pendingAutoPlay.fen = fen;
+      return;
+    }
+
+    clearAutoPlayTimer();
+    pendingAutoPlay = { key, uci: picked.uci, fen };
     const delay = computeAutoPlayDelayMs(EYE.autoPlayMs);
     autoPlayTimer = setTimeout(() => {
+      const task = pendingAutoPlay;
       autoPlayTimer = 0;
-      if (!EYE.autoPlay || fenKey(EYE.fen) !== key) return;
+      pendingAutoPlay = null;
+      if (!EYE.autoPlay || !task || fenKey(EYE.fen) !== task.key) return;
       const nowTurn = String(EYE.fen || "").trim().split(/\s+/)[1] || EYE.turn;
       if (nowTurn !== (EYE.flipped ? "b" : "w")) return;
-      lastAutoPlayedFen = key;
-      executeAutoMove(picked.uci, fen);
+      lastAutoPlayedFen = task.key;
+      executeAutoMove(task.uci, task.fen);
     }, delay);
   }
 
@@ -700,6 +719,7 @@ window.__eyeReportUrl = "";
       const picked = EYE.moves.find((m) => m.picked) || EYE.moves[0];
       const curKey = fenKey(EYE.fen);
       if (picked && (autoPlayTimer || (curKey && curKey !== lastAutoPlayedFen))) {
+        clearAutoPlayTimer();
         scheduleAutoPlay(picked, EYE.fen);
       }
     }
@@ -2030,34 +2050,52 @@ window.__eyeReportUrl = "";
     return selectWinMoves(ordered, fen);
   }
 
-  function searchPlanFor(mode) {
-    if (EYE.engine === "sf19") {
+  function isPlayerTurnFen(fen) {
+    const f = fen || EYE.fen;
+    if (!f) return true;
+    const parts = String(f).trim().split(/\s+/);
+    const turn = parts[1] === "b" ? "b" : parts[1] === "w" ? "w" : EYE.turn;
+    return turn === (EYE.flipped ? "b" : "w");
+  }
+
+  function searchPlanFor(mode, fen) {
+    const sf19 = EYE.engine === "sf19";
+    if (!isPlayerTurnFen(fen)) {
+      return [{ mpv: 4, depth: sf19 ? 9 : 7, movetime: 140, emit: true }];
+    }
+    if (sf19) {
       if (mode === "lose") {
-        return [{ mpv: 45, depth: 8, movetime: 750, clear: true }];
+        return [{ mpv: 36, depth: 7, movetime: 480, emit: true }];
       }
       if (mode === "legit") {
         return [
-          { mpv: 14, depth: 9, movetime: 360, clear: true },
-          { mpv: 6, depth: 13, movetime: 620, clear: false },
+          { mpv: 10, depth: 8, movetime: 200, emit: true },
+          { mpv: 4, depth: 13, movetime: 380, emit: true },
         ];
       }
+      if (EYE.autoPlay && EYE.autoPlayMs <= 100) {
+        return [{ mpv: 4, depth: 10, movetime: 180, emit: true }];
+      }
       return [
-        { mpv: 28, depth: 8, movetime: 320, clear: true },
-        { mpv: 4, depth: 15, movetime: 750, clear: false },
+        { mpv: 5, depth: 9, movetime: 180, emit: true },
+        { mpv: 4, depth: 15, movetime: 480, emit: true },
       ];
     }
     if (mode === "lose") {
-      return [{ mpv: 45, depth: 7, movetime: 750, clear: true }];
+      return [{ mpv: 36, depth: 7, movetime: 520, emit: true }];
     }
     if (mode === "legit") {
       return [
-        { mpv: 14, depth: 8, movetime: 420, clear: true },
-        { mpv: 6, depth: 10, movetime: 550, clear: false },
+        { mpv: 8, depth: 7, movetime: 280, emit: true },
+        { mpv: 5, depth: 10, movetime: 360, emit: true },
       ];
     }
+    if (EYE.autoPlay && EYE.autoPlayMs <= 100) {
+      return [{ mpv: 4, depth: 8, movetime: 250, emit: true }];
+    }
     return [
-      { mpv: 28, depth: 6, movetime: 360, clear: true },
-      { mpv: 4, depth: 11, movetime: 680, clear: false },
+      { mpv: 5, depth: 8, movetime: 260, emit: true },
+      { mpv: 4, depth: 11, movetime: 420, emit: true },
     ];
   }
 
@@ -2243,7 +2281,8 @@ window.__eyeReportUrl = "";
         if (!this.ready) {
           this.ready = true;
           this.worker.postMessage("setoption name MultiPV value 6");
-          this.worker.postMessage("setoption name Hash value " + (EYE.engine === "sf19" ? "32" : "16"));
+          this.worker.postMessage("setoption name Hash value " + (EYE.engine === "sf19" ? "64" : "16"));
+          clearNextSearch = true;
           log("engine ready", EYE.engine);
           if (this.queued) {
             const fen = this.queued;
@@ -2297,7 +2336,10 @@ window.__eyeReportUrl = "";
       this.multi = {};
       this.searching = true;
       this.stopSent = false;
-      if (step.clear) this.worker.postMessage("ucinewgame");
+      if (job.passIndex === 0 && clearNextSearch) {
+        this.worker.postMessage("ucinewgame");
+        clearNextSearch = false;
+      }
       this.worker.postMessage(`setoption name MultiPV value ${step.mpv}`);
       this.worker.postMessage(`position fen ${job.fen}`);
       this.worker.postMessage(`go depth ${step.depth} movetime ${step.movetime}`);
@@ -2316,6 +2358,7 @@ window.__eyeReportUrl = "";
 
       const job = this.activeJob;
       if (!job) return;
+      const step = job.passes[job.passIndex];
 
       const ordered = Object.keys(this.multi)
         .map(Number)
@@ -2333,17 +2376,18 @@ window.__eyeReportUrl = "";
       const legalCount = Object.keys(job.pool).length;
       const topMate = ordered[0] && ordered[0].kind === "mate" && ordered[0].mate === 1;
       const nextStep = job.passes[job.passIndex + 1];
-
-      if (nextStep && legalCount > nextStep.mpv && !topMate) {
-        job.passIndex++;
-        this.startPass(job);
-        return;
-      }
+      const hasNext = Boolean(nextStep && legalCount > nextStep.mpv && !topMate);
 
       const list = Object.values(job.pool);
-      if (!list.length) return;
-      this.lastAnalysis = { fen: job.fen, mode: job.mode, list };
-      this.emit(list, job.fen);
+      if (list.length && (step.emit || !hasNext)) {
+        this.lastAnalysis = { fen: job.fen, mode: job.mode, list };
+        this.emit(list, job.fen);
+      }
+
+      if (hasNext) {
+        job.passIndex++;
+        this.startPass(job);
+      }
     },
 
     emit(list, fen) {
@@ -2417,7 +2461,7 @@ window.__eyeReportUrl = "";
       const job = {
         fen,
         mode: EYE.mode,
-        passes: searchPlanFor(EYE.mode),
+        passes: searchPlanFor(EYE.mode, fen),
         passIndex: 0,
         pool: {},
       };
@@ -4359,21 +4403,23 @@ window.__eyeReportUrl = "";
     if (!state) return;
 
     if (state.fen !== lastFen) {
-      // Pages rebuild the board mid-animation; wait for it to settle first.
+      // DOM boards animate pieces briefly; direct state readers (React/Chess.com) are instant.
+      const settleMs = state.source === "react" || state.source === "chesscom" ? 0 : 40;
       if (state.fen !== pendingFen) {
         pendingFen = state.fen;
         pendingSince = performance.now();
-        return;
+        if (settleMs > 0) return;
       }
-      if (performance.now() - pendingSince < 120) return;
+      if (settleMs > 0 && performance.now() - pendingSince < settleMs) return;
 
-      // Rotate legit salt when a fresh game starts.
+      // Rotate legit salt and clear transposition table only when a fresh game starts.
       if (state.fen.startsWith("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w ")) {
         if (sawNonStart) {
           sessionSalt = (Math.imul(sessionSalt, 1664525) + 1013904223) >>> 0;
           sawNonStart = false;
           legitStats = { moves: 0, totalLossCp: 0, lastFen: "" };
           EYE.legitAcc = null;
+          clearNextSearch = true;
         }
       } else {
         sawNonStart = true;
@@ -4518,6 +4564,7 @@ window.__eyeReportUrl = "";
     classifyMoveBadge,
     estimatedLegitAccuracy,
     computeThinkMs,
+    searchPlanFor,
     cpOf,
     drawArrows,
     setMode,
